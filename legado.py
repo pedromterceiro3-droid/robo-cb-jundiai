@@ -601,10 +601,8 @@ def criar_auditoria(token: str, refresh: str | None, nome: str, data, comentario
     lg = Legado(token, refresh, empresa_id, url_novo=URL_NOVA_AUD, marca=("TabPanelDadosGerais", "Nome"),
                 campo=CAMPO_AUD).abrir()
     sid, snome = unidade
-    if (lg.unidade() or ("",))[0] != sid:
-        if not lg._escolher("site", sid, snome, lambda: (lg.unidade() or ("",))[0] == sid):
-            log.info("Leankeep antigo: unidade da auditoria preenchida direto (sem postback)")
     c = lg.c
+    # igual ao navegador: a escolha da unidade não faz postback, só preenche os campos
     lg.campos[c("site") + "$Value"], lg.campos[c("site") + "$Text"] = valor_qs(sid, snome), snome
     lg.campos[c("responsavel") + "$Value"] = valor_qs(*responsavel)
     lg.campos[c("responsavel") + "$Text"] = responsavel[1]
@@ -612,19 +610,30 @@ def criar_auditoria(token: str, refresh: str | None, nome: str, data, comentario
     lg.campos[c("data")] = data.strftime("%d/%m/%Y")
     lg.campos[c("status")] = "1"  # Pendente
     lg.campos[c("comentarios")] = comentarios[:1000]
+    lg.campos.pop(c("site").rsplit("$", 1)[0] + "$TornarModelo", None)  # "Tornar modelo" desmarcado
+    # Salvar como o site faz: postback assíncrono (UpdatePanel)
+    alvo = f"{lg.pre}$PageContent$SaveButton$_Button"
     dados = dict(lg.campos)
-    dados["__EVENTTARGET"], dados["__EVENTARGUMENT"] = f"{lg.pre}$PageContent$SaveButton$_Button", ""
-    r = lg.http.post(lg.action, data=dados, headers={"Referer": quote(lg.action, safe=":/?&=%#;+,@!$'()*~.-_")})
+    dados[f"{lg.pre}$scriptManager1"] = f"{lg.pre}$PageContent$UpdatePanel1|{alvo}"
+    dados["__EVENTTARGET"], dados["__EVENTARGUMENT"], dados["__ASYNCPOST"] = alvo, "", "true"
+    r = lg.http.post(lg.action, data=dados, headers={
+        "Referer": quote(lg.action, safe=":/?&=%#;+,@!$'()*~.-_"),
+        "X-MicrosoftAjax": "Delta=true", "X-Requested-With": "XMLHttpRequest",
+        "Content-Type": "application/x-www-form-urlencoded; charset=utf-8"})
     r.raise_for_status()
+    log.info("Leankeep antigo: salvar auditoria -> %s", r.text[:300].replace("\n", " "))
     # confere na lista (só conta como criada quando aparece lá)
     for a in reversed(base.auditorias()):
         if a["nome"].strip().lower() == nome.strip().lower() and a["data"] == data.strftime("%Y-%m-%d"):
             return a
+    erro = re.search(r"\|error\|\d*\|([^|]{3,300})\|", r.text)
+    if erro:
+        raise RuntimeError(f"o Leankeep recusou: {unescape(erro.group(1))[:250]}")
     alertas = re.findall(r"""alert\(\s*['"]([^'"]{3,200})['"]""", r.text)
     valid = re.findall(r'(?is)<span[^>]+(?:Validator|error|erro)[^>]*>\s*([^<]{3,150})</span>', r.text)
     raise RuntimeError("o Leankeep não salvou a auditoria. "
                        + (f"Avisos: {' | '.join(dict.fromkeys(alertas + valid))[:300]}. " if alertas or valid else "")
-                       + f"Página: {str(r.url)[-60:]}")
+                       + f"Resposta: {' '.join(re.sub(r'<[^>]+>', ' ', r.text).split())[:160]}")
 
 
 # =====================================================================
