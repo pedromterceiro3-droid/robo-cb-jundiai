@@ -123,6 +123,13 @@ def _itens_seletor(html: str) -> list[tuple[str, str]]:
     return [(i, unescape(t)) for i, t in itens]
 
 
+class ErroLeankeep(RuntimeError):
+    """Erro com o texto completo da resposta (o robô manda como arquivo para o gestor)."""
+    def __init__(self, msg: str, texto: str = ""):
+        super().__init__(msg)
+        self.texto = texto
+
+
 def valor_qs(id_: str, texto: str) -> str:
     return json.dumps({"List": [{"Value": str(id_), "Text": texto}]}, ensure_ascii=False, separators=(",", ":"))
 
@@ -640,9 +647,13 @@ def criar_auditoria(token: str, refresh: str | None, nome: str, data, comentario
     valid += [m.group(0).strip() for m in re.finditer(
         r"[^|.]{0,60}(?:obrigat|inv[aá]lid|j[aá] existe|selecione|n[aã]o foi poss|erro\b|deve ser)[^|.]{0,100}", plano, re.I)]
     log.warning("Leankeep antigo: auditoria não salvou. Texto da resposta: %s", plano[:2000])
-    raise RuntimeError("o Leankeep não salvou a auditoria. "
+    enviados = "\n".join(f"{k} = {str(v)[:200]}" for k, v in dados.items() if not k.startswith("__VIEWSTATE")
+                         and k != "__EVENTVALIDATION")
+    raise ErroLeankeep("o Leankeep não salvou a auditoria. "
                        + (f"Avisos: {' | '.join(dict.fromkeys(alertas + valid))[:300]}. " if alertas or valid else "")
-                       + ("" if alertas or valid else f"Resposta: {plano[:200]}"))
+                       + ("" if alertas or valid else f"Resposta: {plano[:200]}"),
+                       texto=f"RESPOSTA DO LEANKEEP (texto):\n{plano}\n\nRESPOSTA (bruta, início):\n{r.text[:6000]}"
+                             f"\n\nCAMPOS ENVIADOS:\n{enviados}")
 
 
 # =====================================================================

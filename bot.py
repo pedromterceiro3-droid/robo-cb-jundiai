@@ -1874,6 +1874,15 @@ async def aud_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
                          f"<i>Confira na lista de Auditorias antes de tentar de novo.</i>",
                          reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
                              "🔁 Tentar de novo", callback_data=f"au|s|{nome}|{p[3]}")]]))
+            detalhe = getattr(e, "texto", "") or getattr(getattr(e, "__cause__", None), "texto", "")
+            if detalhe:
+                import io
+                try:
+                    await context.bot.send_document(q.message.chat.id, io.BytesIO(detalhe.encode("utf-8")),
+                                                    filename="resposta_leankeep_auditoria.txt",
+                                                    caption="Detalhe para o suporte do robô (mande este arquivo no chat do Claude).")
+                except Exception:
+                    log.exception("Não consegui mandar o detalhe da auditoria")
             return
         extra = " (já existia, não criei outra)" if a.get("ja_existia") else ""
         await enviar(context.bot, q.message.chat.id,
