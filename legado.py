@@ -575,7 +575,7 @@ def _linhas_aud(html: str) -> list[dict]:
 
 
 def _num_auditoria(nome: str) -> int | None:
-    m = re.fullmatch(r"\s*auditoria\s*(\d+)\s*", nome or "", re.I)
+    m = re.fullmatch(r"\s*auditoria\s*(\d+)\s*(?:[-–]\s*\d{1,2}/\d{2,4}\s*)?", nome or "", re.I)
     return int(m.group(1)) if m else None
 
 
@@ -654,6 +654,10 @@ def criar_auditoria(token: str, refresh: str | None, nome: str, data, comentario
                 alertas.append(txt_alerta[:300])
         except Exception as e:
             log.info("Leankeep antigo: não consegui abrir o alerta: %s", e)
+    if any("mesmo nome" in a.lower() for a in alertas) and not re.search(r"\d/\d", nome):
+        # o Leankeep não aceita nome repetido (ex.: já existe "Auditoria 5" de outro mês): usa o mês no nome
+        log.warning("Leankeep antigo: já existe auditoria '%s'; criando como '%s - %s'", nome, nome, data.strftime("%m/%Y"))
+        return criar_auditoria(token, refresh, f"{nome} - {data:%m/%Y}", data, comentarios, empresa_id, unidade, responsavel)
     valid = re.findall(r'(?is)<span[^>]+(?:Validator|error|erro|Message)[^>]*>\s*([^<]{3,150})</span>', r.text)
     plano = " ".join(unescape(re.sub(r"<script.*?</script>|<[^>]+>", " ", r.text, flags=re.S | re.I)).split())
     valid += [m.group(0).strip() for m in re.finditer(
