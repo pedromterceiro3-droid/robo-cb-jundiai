@@ -642,6 +642,18 @@ def criar_auditoria(token: str, refresh: str | None, nome: str, data, comentario
         raise RuntimeError(f"o Leankeep recusou: {unescape(erro.group(1))[:250]}")
     alertas = re.findall(r"""alert\(\s*['"]([^'"]{3,200})['"]""", r.text)
     alertas += re.findall(r"""(?:ShowMessage|showMessage|MessageBox|radalert|ShowError)\(\s*['"]([^'"]{3,200})['"]""", r.text)
+    # o Leankeep mostra o motivo numa janelinha (Messages/AlertPage.aspx, com o texto cifrado para esta sessão):
+    # o robô abre a janelinha na mesma sessão e lê o texto
+    for u in re.findall(r"(?:\.\./)?Messages/AlertPage\.aspx\?[^'\"\s]+", r.text):
+        try:
+            ra = lg.http.get("https://app.leankeep.com/" + u.split("../")[-1].lstrip("/"))
+            txt_alerta = " ".join(unescape(re.sub(r"<script.*?</script>|<style.*?</style>|<[^>]+>", " ", ra.text,
+                                                  flags=re.S | re.I)).split())
+            log.warning("Leankeep antigo: alerta ao salvar auditoria: %s", txt_alerta[:500])
+            if txt_alerta:
+                alertas.append(txt_alerta[:300])
+        except Exception as e:
+            log.info("Leankeep antigo: não consegui abrir o alerta: %s", e)
     valid = re.findall(r'(?is)<span[^>]+(?:Validator|error|erro|Message)[^>]*>\s*([^<]{3,150})</span>', r.text)
     plano = " ".join(unescape(re.sub(r"<script.*?</script>|<[^>]+>", " ", r.text, flags=re.S | re.I)).split())
     valid += [m.group(0).strip() for m in re.finditer(
