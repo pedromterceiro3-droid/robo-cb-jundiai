@@ -603,6 +603,10 @@ def criar_auditoria(token: str, refresh: str | None, nome: str, data, comentario
     sid, snome = unidade
     c = lg.c
     # igual ao navegador: a escolha da unidade não faz postback, só preenche os campos
+    faltam = [k for k in ("site", "nome", "data", "status") if not any(n.startswith(c(k)) for n in lg.campos)]
+    if faltam:
+        parecidos = [n.rsplit("$", 2)[-2:] for n in lg.campos if "DadosGerais" in n]
+        raise RuntimeError(f"o formulário da auditoria veio diferente (faltam {faltam}). Campos: {parecidos}"[:400])
     lg.campos[c("site") + "$Value"], lg.campos[c("site") + "$Text"] = valor_qs(sid, snome), snome
     lg.campos[c("responsavel") + "$Value"] = valor_qs(*responsavel)
     lg.campos[c("responsavel") + "$Text"] = responsavel[1]
@@ -630,10 +634,15 @@ def criar_auditoria(token: str, refresh: str | None, nome: str, data, comentario
     if erro:
         raise RuntimeError(f"o Leankeep recusou: {unescape(erro.group(1))[:250]}")
     alertas = re.findall(r"""alert\(\s*['"]([^'"]{3,200})['"]""", r.text)
-    valid = re.findall(r'(?is)<span[^>]+(?:Validator|error|erro)[^>]*>\s*([^<]{3,150})</span>', r.text)
+    alertas += re.findall(r"""(?:ShowMessage|showMessage|MessageBox|radalert|ShowError)\(\s*['"]([^'"]{3,200})['"]""", r.text)
+    valid = re.findall(r'(?is)<span[^>]+(?:Validator|error|erro|Message)[^>]*>\s*([^<]{3,150})</span>', r.text)
+    plano = " ".join(unescape(re.sub(r"<script.*?</script>|<[^>]+>", " ", r.text, flags=re.S | re.I)).split())
+    valid += [m.group(0).strip() for m in re.finditer(
+        r"[^|.]{0,60}(?:obrigat|inv[aá]lid|j[aá] existe|selecione|n[aã]o foi poss|erro\b|deve ser)[^|.]{0,100}", plano, re.I)]
+    log.warning("Leankeep antigo: auditoria não salvou. Texto da resposta: %s", plano[:2000])
     raise RuntimeError("o Leankeep não salvou a auditoria. "
                        + (f"Avisos: {' | '.join(dict.fromkeys(alertas + valid))[:300]}. " if alertas or valid else "")
-                       + f"Resposta: {' '.join(re.sub(r'<[^>]+>', ' ', r.text).split())[:160]}")
+                       + ("" if alertas or valid else f"Resposta: {plano[:200]}"))
 
 
 # =====================================================================
