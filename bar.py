@@ -573,13 +573,14 @@ def texto_obrigado(r: dict, rotulo: str, feitos: int, quem: str) -> str:
     return "\n".join(L)
 
 
-async def agradecer(bot, chat, thread, msg_id, texto):
+async def agradecer(bot, chat, thread, msg_id, texto, kb=None):
     """Reação na foto/mensagem entregue + mensagem de agradecimento respondendo a ela."""
     if not cfg().get("agradecer", True):
         return
     from types import SimpleNamespace
     await B.reagir(bot, SimpleNamespace(chat=SimpleNamespace(id=chat), message_id=msg_id), cfg().get("reacao", "🙏"))
-    return await B.enviar(bot, chat, texto, message_thread_id=thread or None, reply_to_message_id=msg_id)
+    return await B.enviar(bot, chat, texto, message_thread_id=thread or None, reply_to_message_id=msg_id,
+                          **({"reply_markup": kb} if kb else {}))
 
 
 def ligar_msg(d: dict, chat, mid, link: str):
@@ -640,6 +641,10 @@ def data_citada(texto: str, postada: datetime):
                 achou = date(ano - 1, mes, dia)
         except ValueError:
             achou = None
+    elif _re.search(r"\b(1a|1|primeira)\s*quinzena\b", t):
+        return quinzena_ref(postada, "Q1").date()
+    elif _re.search(r"\b(2a|2|segunda)\s*quinzena\b", t):
+        return quinzena_ref(postada, "Q2").date()
     elif _re.search(r"\banteontem\b", t):
         achou = hoje - timedelta(days=2)
     elif _re.search(r"\bontem\b", t):
@@ -647,6 +652,85 @@ def data_citada(texto: str, postada: datetime):
     if not achou or achou > hoje or (hoje - achou).days > int(cfg().get("dias_data_citada", 35)):
         return None
     return achou
+
+
+def quinzena_ref(postada: datetime, q: str) -> datetime:
+    """Dia de referência da quinzena escolhida. '2ª quinzena' dita até o dia 15 = a do mês passado."""
+    d = postada.date()
+    if q == "Q1":
+        ref = d.replace(day=1)
+    elif d.day > 15:
+        ref = d.replace(day=16)
+    else:
+        ref = (d.replace(day=1) - timedelta(days=1)).replace(day=16)
+    return datetime.combine(ref, time(12, 0), tzinfo=B.FUSO)
+
+
+def kb_quinzena(r: dict, pchave: str, post_mid) -> InlineKeyboardMarkup | None:
+    """Botão para trocar a quinzena de uma entrega quinzenal (ex.: evidência atrasada da 1ª)."""
+    if r.get("tipo") != "quinzenal" or not post_mid or not pchave.endswith(("-Q1", "-Q2")):
+        return None
+    outra = "Q2" if pchave.endswith("Q1") else "Q1"
+    return InlineKeyboardMarkup([[InlineKeyboardButton(
+        f"↔️ Era da {'1ª' if outra == 'Q1' else '2ª'} quinzena", callback_data=f"bq|{r['id']}|{post_mid}|{outra}")]])
+
+
+def mover_quinzena(d: dict, rid: str | None, link: str, q: str):
+    """Passa a(s) entrega(s) daquela postagem para a quinzena q. Devolve (rotina, pchave, rotulo) ou None."""
+    feito = None
+    for ev in d["evid"]:
+        r = rot(ev["rotina"])
+        if ev.get("link") != link or not r or r.get("tipo") != "quinzenal" or (rid and ev["rotina"] != rid):
+            continue
+        postada = datetime.fromisoformat(ev["em"])
+        pchave, fim, rotulo = periodo(r, quinzena_ref(postada, q))
+        ev["periodo"] = pchave
+        ev.pop("fora_do_prazo", None)
+        if postada > fim:
+            ev["fora_do_prazo"] = True
+        feito = (r, pchave, rotulo)
+    return feito
+
+
+async def botao_quinzena(update: Update, context):
+    """↔️ Era da 1ª/2ª quinzena (no agradecimento de uma entrega quinzenal)."""
+    q = update.callback_query
+    _, rid, post_mid, alvo = q.data.split("|", 3)
+    d = dados()
+    link = (d.get("msg_evid") or {}).get(f"{q.message.chat.id}:{post_mid}")
+    res = mover_quinzena(d, rid, link, alvo) if link else None
+    if not res:
+        await q.answer("Não achei essa entrega.", show_alert=True)
+        return
+    gravar(d)
+    r, pchave, rotulo = res
+    await q.answer(f"Passei para a {rotulo} ✅")
+    ev = next((e for e in d["evid"] if e.get("link") == link and e["rotina"] == rid), {})
+    try:
+        await q.edit_message_text(B.limpar_texto(texto_obrigado(r, rotulo, len(entregas(d, rid, pchave)), ev.get("quem", ""))
+                                                 + ("\n<i>Entregue depois do prazo dessa quinzena.</i>" if ev.get("fora_do_prazo") else "")),
+                                  parse_mode=ParseMode.HTML, reply_markup=kb_quinzena(r, pchave, post_mid))
+    except Exception:
+        pass
+
+
+async def cmd_quinzena(update: Update, context):
+    """/quinzena 1 ou /quinzena 2, respondendo à foto (ou ao agradecimento do robô): troca a quinzena da entrega."""
+    msg = update.effective_message
+    arg = (context.args[0] if context.args else "").strip().lower()
+    alvo = "Q1" if arg in ("1", "1a", "1ª", "primeira") else "Q2" if arg in ("2", "2a", "2ª", "segunda") else None
+    if not msg.reply_to_message or not alvo:
+        await msg.reply_text("Responda à foto da entrega com /quinzena 1 ou /quinzena 2.")
+        return
+    d = dados()
+    link = (d.get("msg_evid") or {}).get(f"{msg.chat.id}:{msg.reply_to_message.message_id}")
+    res = mover_quinzena(d, None, link, alvo) if link else None
+    if not res:
+        await msg.reply_text("Não achei entrega quinzenal ligada a essa mensagem.")
+        return
+    gravar(d)
+    await B.reagir(context.bot, msg, "👍")
+    await msg.reply_text(f"✅ {res[0].get('nome_curto', res[0]['nome'])}: passei para a {res[2]}.")
 
 
 def quando_referencia(texto: str, postada: datetime) -> datetime:
@@ -700,7 +784,8 @@ async def on_mensagem(update: Update, context) -> bool:
         ligar_msg(d, msg.chat.id, msg.message_id, link_msg(msg))
         if cfg().get("agradecer", True):
             m = await agradecer(context.bot, msg.chat.id, msg.message_thread_id if msg.is_topic_message else None,
-                                msg.message_id, texto_obrigado(r, rotulo, len(entregas(d, r["id"], pchave)), quem))
+                                msg.message_id, texto_obrigado(r, rotulo, len(entregas(d, r["id"], pchave)), quem),
+                                kb_quinzena(r, pchave, msg.message_id))
             ligar_msg(d, msg.chat.id, getattr(m, "message_id", None), link_msg(msg))
         else:
             await B.reagir(context.bot, msg)
@@ -723,7 +808,12 @@ async def on_mensagem(update: Update, context) -> bool:
     opcoes = opcoes[:int(cfg().get("max_opcoes_classificar", 16))]
     bt = lambda r: InlineKeyboardButton(r.get("botao") or r.get("nome_curto") or r["nome"][:30],
                                         callback_data=f"bc|{msg.message_id}|{r['id']}")
-    botoes = [[bt(r)] for r in opcoes if r in cands]          # do tópico: uma por linha, no topo
+    rot_q = lambda r, q: InlineKeyboardButton(f"{r.get('botao') or r.get('nome_curto') or r['nome'][:24]} · {q[1]}ª quinzena",
+                                             callback_data=f"bc|{msg.message_id}|{r['id']}|{q}")
+    botoes = []
+    for r in opcoes:
+        if r in cands:  # do tópico: uma por linha, no topo (quinzenal: 1ª e 2ª quinzena)
+            botoes.append([rot_q(r, "Q1"), rot_q(r, "Q2")] if r.get("tipo") == "quinzenal" else [bt(r)])
     outras = [r for r in opcoes if r not in cands]             # demais pendências: duas por linha
     botoes += [[bt(r) for r in outras[i:i + 2]] for i in range(0, len(outras), 2)]
     botoes.append([InlineKeyboardButton("❌ Não é entrega", callback_data=f"bc|{msg.message_id}|-")])
@@ -748,7 +838,9 @@ async def lembrar_classificacao(bot, d, agora):
 
 async def botao_classificar(update: Update, context):
     q = update.callback_query
-    _, mid, rid = q.data.split("|", 2)
+    partes = q.data.split("|")
+    mid, rid = partes[1], partes[2]
+    quinz = partes[3] if len(partes) > 3 else None
     d = dados()
     p = d["classificar"].get(mid)
     if rid == "-":  # não era entrega: some a pergunta
@@ -766,7 +858,8 @@ async def botao_classificar(update: Update, context):
         return
     del d["classificar"][mid]
     quando = datetime.fromisoformat(p["em"])
-    pchave, rotulo = registrar(d, r, quando_referencia(p["texto"], quando), p["quem"],
+    ref = quinzena_ref(quando, quinz) if quinz and r.get("tipo") == "quinzenal" else quando_referencia(p["texto"], quando)
+    pchave, rotulo = registrar(d, r, ref, p["quem"],
                                f"postagem (botão de {q.from_user.full_name})", p["link"], p["texto"], postada=quando)
     ligar_msg(d, p["chat"], int(mid), p["link"])
     ligar_msg(d, p["chat"], q.message.message_id, p["link"])
@@ -775,7 +868,7 @@ async def botao_classificar(update: Update, context):
     await q.answer("Registrado! Obrigado!")
     try:  # a pergunta "o que foi postado?" vira o agradecimento
         await q.edit_message_text(B.limpar_texto(texto_obrigado(r, rotulo, feitos, p["quem"])),
-                                  parse_mode=ParseMode.HTML)
+                                  parse_mode=ParseMode.HTML, reply_markup=kb_quinzena(r, pchave, mid))
     except Exception:
         pass
     if cfg().get("agradecer", True):
@@ -1028,5 +1121,7 @@ def registrar_handlers(app):
     app.add_handler(CommandHandler("bar", cmd_bar))
     app.add_handler(CommandHandler("farol", cmd_farol))
     app.add_handler(CallbackQueryHandler(botao_classificar, pattern=r"^bc\|"))
+    app.add_handler(CallbackQueryHandler(botao_quinzena, pattern=r"^bq\|"))
+    app.add_handler(CommandHandler("quinzena", cmd_quinzena))
     app.add_handler(CallbackQueryHandler(botao_feito_bar, pattern=r"^bf\|"))
     app.add_handler(CallbackQueryHandler(botao_reenviar_bar, pattern=r"^bg\|"))
