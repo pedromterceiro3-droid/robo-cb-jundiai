@@ -13,7 +13,7 @@ import csv
 import io
 import re
 import zipfile
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from html import escape, unescape
 from html.parser import HTMLParser
 from xml.etree import ElementTree as ET
@@ -179,22 +179,126 @@ class NFStock:
             return b""  # período sem notas (o site devolve a página de novo)
         return r.content
 
-    def parcelas(self, de, ate) -> list[list]:
-        """Uma linha por parcela (duplicata) das NF-e recebidas, no formato da aba 'BD arquivo PDF'."""
-        z = self.xml_nfe(de, ate)
-        if not z:
-            return []
-        out = []
-        with zipfile.ZipFile(io.BytesIO(z)) as zf:
-            for nome in sorted(zf.namelist()):
-                if not nome.lower().endswith(".xml"):
+    def notas_xml(self, de, ate) -> list:
+        """XML de todas as NF-e recebidas do período (já sem namespace)."""
+        return _ler_xmls(self.xml_nfe(de, ate))
+
+
+def _ler_xmls(z: bytes) -> list:
+    if not z:
+        return []
+    out = []
+    with zipfile.ZipFile(io.BytesIO(z)) as zf:
+        for nome in sorted(zf.namelist()):
+            if not nome.lower().endswith(".xml"):
+                continue
+            try:
+                raiz = _sem_ns(ET.fromstring(zf.read(nome)))
+            except ET.ParseError:
+                continue
+            if raiz.find(".//infNFe") is not None:
+                out.append(raiz)
+    return out
+
+
+def parcelas(notas: list) -> list[list]:
+    """Uma linha por parcela (duplicata) das NF-e recebidas, no formato da aba 'BD arquivo PDF'."""
+    out = []
+    for raiz in notas:
+        if _eh_devolucao(raiz):
+            continue
+        out.extend(_parcelas_xml(raiz, ""))
+    return out
+
+
+def _eh_devolucao(raiz) -> bool:
+    inf = raiz.find(".//infNFe")
+    return (inf.findtext("ide/tpNF") or "").strip() == "0" or (inf.findtext("ide/finNFe") or "").strip() == "4"
+
+
+def _br(v: float) -> str:
+    return f"{v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def _num_chave(ch: str) -> str:
+    return str(int(ch[25:34])) if len(ch) == 44 and ch[25:34].isdigit() else ""
+
+
+def devolucoes(notas: list, nfs: list[list]) -> list[list]:
+    """Notas de devolução/anulação emitidas pelo fornecedor em formulário próprio (NF-e de ENTRADA),
+    ligadas à NF de venda de origem. nfs = linhas do CSV de NF-e recebidas (de um período maior),
+    no formato da aba 'BD NF stock NF'. Colunas da aba 'BD devoluções':
+    Chave devolução, Nº, Série, CPF/CNPJ, Fornecedor, Emissão, Natureza, Valor, Chave NF origem,
+    Nº NF origem, Emissão origem, Valor NF origem, Tipo, Como achou, Justificativa (devolução), Justificativa (origem)"""
+    por_chave = {l[5]: l for l in nfs if len(l) >= 10}
+    usadas = set()
+    devs = []
+    for raiz in notas:
+        if not _eh_devolucao(raiz):
+            continue
+        inf = raiz.find(".//infNFe")
+        t = lambda c: (inf.findtext(c) or "").strip()
+        chave = (inf.get("Id") or "").replace("NFe", "")
+        cnpj = re.sub(r"\D", "", t("emit/CNPJ") or t("emit/CPF"))
+        em = _data_iso(t("ide/dhEmi") or t("ide/dEmi"))
+        valor = _f(t("total/ICMSTot/vNF")) or 0.0
+        refs = [r.text.strip() for r in inf.findall("ide/NFref/refNFe") if r.text]
+        como = "Chave referenciada na nota"
+        if not refs:
+            obs = t("infAdic/infCpl") + " " + t("infAdic/infAdFisco")
+            refs = [k for k in re.findall(r"(?<!\d)\d{44}(?!\d)", obs) if k != chave]
+            como = "Chave citada nas observações"
+        refs = list(dict.fromkeys(refs))
+        if not refs:  # sem chave: mesma empresa (raiz do CNPJ), mesmo valor, venda anterior ainda não ligada
+            cands = []
+            for l in nfs:
+                if len(l) < 10 or l[5] == chave or l[5] in usadas:
                     continue
-                try:
-                    raiz = ET.fromstring(zf.read(nome))
-                except ET.ParseError:
+                if re.sub(r"\D", "", l[2])[:8] != cnpj[:8] or l[9] is None or abs(l[9] - valor) >= 0.01:
                     continue
-                out.extend(_parcelas_xml(raiz, nome.rsplit("/", 1)[-1]))
-        return out
+                d = _data(l[8])
+                if em and d and d > em:
+                    continue
+                cands.append((d or date.min, l[5]))
+            if cands:
+                refs = [max(cands)[1]]
+                como = "Mesmo fornecedor e mesmo valor"
+        usadas.update(refs)
+        devs.append({"chave": chave, "num": t("ide/nNF"), "serie": t("ide/serie"), "cnpj": _fmt_doc(cnpj),
+                     "nome": t("emit/xNome"), "em": em, "nat": t("ide/natOp"), "valor": valor,
+                     "refs": refs, "como": como if refs else "Não achei a NF de origem"})
+    # soma das devoluções por NF de origem (pode haver mais de uma devolução para a mesma venda)
+    grupo = {}
+    for d in devs:
+        if d["refs"]:
+            grupo.setdefault(d["refs"][0], []).append(d)
+    out = []
+    for d in devs:
+        ref = d["refs"][0] if d["refs"] else ""
+        orig = por_chave.get(ref)
+        n_orig = ", ".join(str(por_chave[r][1]) if r in por_chave else _num_chave(r) for r in d["refs"])
+        v_orig = orig[9] if orig else None
+        irmas = grupo.get(ref, [d])
+        soma = sum(x["valor"] for x in irmas)
+        nums_dev = ", ".join(x["num"] for x in irmas)
+        if not ref:
+            tipo, j_dev, j_orig = "Sem NF de origem", "Devolução própria - NF de origem não identificada", ""
+        elif v_orig is None:
+            tipo = "Origem fora do período"
+            j_dev = f"Devolução própria - NF origem nº {n_orig}"
+            j_orig = f"Devolução própria - NF nº {nums_dev}"
+        elif abs(soma - v_orig) < 0.01:
+            tipo = "Total"
+            j_dev = f"Devolução própria - NF origem nº {n_orig}"
+            j_orig = f"Devolução própria - anulada pela NF nº {nums_dev}"
+        else:
+            tipo = "Parcial"
+            j_dev = f"Devolução própria parcial - NF origem nº {n_orig}"
+            j_orig = f"Devolução própria parcial (R$ {_br(soma)} de R$ {_br(v_orig)}) - NF nº {nums_dev}"
+        out.append([d["chave"], d["num"], d["serie"], d["cnpj"], d["nome"],
+                    d["em"].strftime("%d/%m/%Y") if d["em"] else "", d["nat"], d["valor"], ref, n_orig,
+                    orig[8] if orig else "", v_orig, tipo, d["como"], j_dev, j_orig])
+    return out
 
 
 def _sem_ns(raiz):
@@ -256,6 +360,7 @@ ABAS = {
     "BD de CFOP": (3, "nssdsn"),
     "BD emitidas": (3, "ssssssssn"),
     "BD arquivo PDF": (2, "snsssdnsdnss"),
+    "BD devoluções": (3, "sssssssnsssnssss"),
 }
 
 _NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -407,20 +512,25 @@ def preencher_planilha(xlsx: bytes, bds: dict[str, list[list]]) -> bytes:
 def buscar_bds(cnpj: str, senha: str, de: date, ate: date, dest_nome: str = "") -> dict[str, list[list]]:
     nf = NFStock(cnpj, senha)
     nf.entrar()
+    nfe = nf.nfe(de, ate)
+    notas = nf.notas_xml(de, ate)
+    # para achar a venda de origem das devoluções, olha também os 90 dias antes do período
+    nfe_ampla = nf.nfe(de - timedelta(days=90), ate) if notas else []
     return {
         "BD NF stock CTE": nf.cte(de, ate),
         "BD NF stock NFSE": nf.nfse(de, ate),
-        "BD NF stock NF": nf.nfe(de, ate),
+        "BD NF stock NF": nfe,
         "BD de CFOP": nf.cfop(de, ate),
         "BD emitidas": nf.emitidas(de, ate),
-        "BD arquivo PDF": nf.parcelas(de, ate),
+        "BD arquivo PDF": parcelas(notas),
+        "BD devoluções": devolucoes(notas, nfe_ampla),
     }
 
 
 def resumo(bds: dict[str, list[list]]) -> list[tuple[str, int, float]]:
     """(aba, quantidade de linhas, soma da última coluna de valor)"""
     col_valor = {"BD NF stock CTE": 11, "BD NF stock NFSE": 5, "BD NF stock NF": 9, "BD de CFOP": 5,
-                 "BD emitidas": 8, "BD arquivo PDF": 9}
+                 "BD emitidas": 8, "BD arquivo PDF": 9, "BD devoluções": 7}
     out = []
     for aba, linhas in bds.items():
         c = col_valor.get(aba)
