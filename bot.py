@@ -32,6 +32,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 
 from leankeep import Atividade, Leankeep
 import bar as BAR
+import nfs_bot as NFS
 from tagme import Tagme
 
 PASTA = Path(__file__).parent
@@ -5841,6 +5842,8 @@ def montar_app(token: str) -> Application:
     import sys as _sys
     BAR.setup(_sys.modules[__name__])
     BAR.registrar_handlers(app)
+    NFS.setup(_sys.modules[__name__])
+    NFS.registrar_handlers(app)
     from telegram.ext import TypeHandler
     app.add_handler(TypeHandler(Update, guardar_pessoa), group=-1)  # guarda nome/@ de quem fala com o robô
     app.add_handler(CommandHandler("start", cmd_start))
