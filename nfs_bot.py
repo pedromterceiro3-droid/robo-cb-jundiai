@@ -62,7 +62,11 @@ def periodos():
     ini_atual = h.replace(day=1)
     fim_ant = ini_atual - timedelta(days=1)
     ini_ant = fim_ant.replace(day=1)
-    return {"ant": (ini_ant, fim_ant), "atual": (ini_atual, h)}
+    fim_ant2 = ini_ant - timedelta(days=1)
+    ini_ant2 = fim_ant2.replace(day=1)
+    return {"ant": (ini_ant, fim_ant), "atual": (ini_atual, h),
+            "ant_atual": (ini_ant, h),          # mês anterior + mês atual (até hoje)
+            "ult2": (ini_ant2, fim_ant)}        # os dois últimos meses fechados
 
 
 def texto_card() -> str:
@@ -88,6 +92,10 @@ def teclado():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(f"🔄 Mês anterior ({_mes(p['ant'][0])})", callback_data="ns|ant")],
         [InlineKeyboardButton(f"🔄 Mês atual ({_mes(p['atual'][0])} até hoje)", callback_data="ns|atual")],
+        [InlineKeyboardButton(f"🔄 Mês anterior + atual ({MESES[p['ant'][0].month - 1]} e "
+                              f"{_mes(p['atual'][0])} até hoje)", callback_data="ns|ant_atual")],
+        [InlineKeyboardButton(f"🔄 Últimos 2 meses fechados ({MESES[p['ult2'][0].month - 1]} e "
+                              f"{_mes(p['ant'][0])})", callback_data="ns|ult2")],
     ])
 
 
@@ -130,7 +138,10 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not autorizado(q.from_user.id):
         await q.answer("Só o gestor pode usar.", show_alert=True)
         return
-    chave = q.data.split("|")[1]
+    chave = q.data.split("|", 1)[1]
+    if chave not in periodos():
+        await q.answer("Botão antigo, mande /nfstock de novo.", show_alert=True)
+        return
     de, ate = periodos()[chave]
     d = dados()
     if not d.get("planilha"):

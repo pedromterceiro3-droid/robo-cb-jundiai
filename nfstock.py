@@ -77,7 +77,9 @@ def _num(txt: str) -> float | None:
     t = re.sub(r"[^\d,.-]", "", txt or "")
     if not t:
         return None
-    return float(t.replace(".", "").replace(",", "."))
+    if "," in t:  # formato brasileiro: 1.384,50
+        return float(t.replace(".", "").replace(",", "."))
+    return float(t)
 
 
 def _cnpj_nome(txt: str) -> tuple[str, str]:
@@ -97,7 +99,9 @@ class NFStock:
     def __init__(self, cnpj: str, senha: str):
         self.cnpj = re.sub(r"\D", "", cnpj)
         self.senha = senha
-        self.c = httpx.Client(base_url=BASE, headers={"User-Agent": UA}, follow_redirects=True, timeout=90)
+        # Accept-Language pt-BR: sem isso o site responde em inglês (datas mm/dd, ponto decimal, "Authorized"...)
+        self.c = httpx.Client(base_url=BASE, headers={"User-Agent": UA, "Accept-Language": "pt-BR,pt;q=0.9"},
+                              follow_redirects=True, timeout=90)
         self.logado = False
 
     def entrar(self):
