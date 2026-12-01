@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import csv
 import io
 import re
 import zipfile
@@ -112,7 +113,8 @@ class NFStock:
             raise ErroNFStock("NF Stock não aceitou o login: " + re.sub(r"\s+", " ", unescape(txt)).strip())
         self.logado = True
 
-    def _rel(self, caminho: str, de: date, ate: date, **extra) -> list[list[str]]:
+    def _csv(self, caminho: str, de: date, ate: date, **extra) -> list[list[str]]:
+        """Baixa o relatório em CSV (o mesmo botão "Arquivo .csv" do site) e devolve as linhas sem o cabeçalho."""
         if not self.logado:
             self.entrar()
         p = {"CpfCnpjUsuario": self.cnpj, "DataDe": de.strftime("%m/%d/%Y 00:00:00"),
@@ -122,55 +124,43 @@ class NFStock:
         if "/Autenticacao/Login" in str(r.url):
             raise ErroNFStock("a sessão do NF Stock caiu no meio da busca")
         r.raise_for_status()
-        linhas = _tabela(r.text)
-        return linhas[1:] if linhas else []  # tira o cabeçalho
+        if "html" in (r.headers.get("content-type") or ""):
+            raise ErroNFStock(f"o NF Stock não devolveu o CSV de {caminho}")
+        txt = r.content.decode("utf-8-sig", errors="replace")
+        linhas = [l for l in csv.reader(io.StringIO(txt)) if any(c.strip() for c in l)]
+        return linhas[1:]
 
-    # cada função devolve as linhas já no formato das colunas da aba BD correspondente
+    # cada função devolve as linhas exatamente nas colunas do CSV do site (= colunas da aba BD)
     def nfe(self, de, ate):
-        out = []
-        for l in self._rel("/Nfe/Imprimir", de, ate, Tipo="Recebidas", Modelo="55"):
-            if len(l) < 9:
-                continue
-            doc, nome = _cnpj_nome(l[2])
-            out.append([l[0], l[1], doc, nome, l[3], l[4], l[5], l[6], l[7], _num(l[8])])
-        return out
+        # Série, Número, CPF/CNPJ, Fornecedor, UF, Chave de acesso, Origem, Status, Emissão, Total
+        return [l[:9] + [_num(l[9])] for l in self._csv("/Nfe/Imprimir", de, ate, Tipo="Recebidas", Modelo="55", csv="true")
+                if len(l) >= 10]
 
     def cfop(self, de, ate):
+        # Número, CPF/CNPJ, Fornecedor, Emissão, Natureza da Operação, Total
         out = []
-        for l in self._rel("/Nfe/ImprimirNaturezaOperacao", de, ate, Tipo="Recebidas", Modelo="55"):
-            if len(l) < 6:
-                continue
-            doc, nome = _cnpj_nome(l[1])
-            n = re.sub(r"\D", "", l[0])
-            out.append([int(n) if n else l[0], doc, nome, _data(l[3]), l[4], _num(l[5])])
+        for l in self._csv("/Nfe/ImprimirNaturezaOperacao", de, ate, Tipo="Recebidas", Modelo="55", csv="true"):
+            if len(l) >= 6:
+                n = re.sub(r"\D", "", l[0])
+                out.append([int(n) if n else l[0], l[1], l[2], _data(l[3]), l[4], _num(l[5])])
         return out
 
     def emitidas(self, de, ate):
-        out = []
-        for l in self._rel("/Nfe/Imprimir", de, ate, Tipo="Emitidas", Modelo="55"):
-            if len(l) < 8:
-                continue
-            doc, nome = _cnpj_nome(l[2])
-            out.append([l[0], l[1], doc, nome, l[3], l[4], l[5], l[6], _num(l[7])])
-        return out
+        # Série, Número, CPF/CNPJ, Destinatário, Chave de acesso, Origem, Status, Emissão, Total
+        return [l[:8] + [_num(l[8])] for l in self._csv("/Nfe/Imprimir", de, ate, Tipo="Emitidas", Modelo="55", csv="true")
+                if len(l) >= 9]
 
-    def cte(self, de, ate, dest_cnpj="", dest_nome=""):
-        out = []
-        for l in self._rel("/Cte/Imprimir", de, ate, Tipo="Recebidos", Status="CTe"):
-            if len(l) < 10:
-                continue
-            doc, nome = _cnpj_nome(l[3])
-            out.append([l[0], l[1], l[2], doc, nome, l[4], dest_cnpj, dest_nome, l[5], l[6], "Autorizadas", l[7],
-                        _num(l[8]), _num(l[9])])
-        return out
+    def cte(self, de, ate):
+        # Modelo, Série, Número, CPF/CNPJ, Fornecedor, UF, Chave de acesso, Origem, Status, Emissão,
+        # Valor de Mercadoria, Valor da Prestação
+        return [l[:10] + [_num(l[10]), _num(l[11])]
+                for l in self._csv("/Cte/Imprimir", de, ate, Tipo="Recebidos", Status="CTe", csv="true") if len(l) >= 12]
 
     def nfse(self, de, ate):
-        out = []
-        for l in self._rel("/Nfse/Imprimir", de, ate, Tipo="Recebidas"):
-            if len(l) < 8:
-                continue
-            out.append([l[0], l[1], l[2], l[3], l[4], _num(l[5]), l[6], l[7]])
-        return out
+        # Número, CPF/CNPJ, Prestador, Origem, Emissão, Valor da Prestação, Município, UF
+        return [l[:5] + [_num(l[5])] + l[6:8] for l in self._csv("/Nfse/Imprimir", de, ate, Tipo="Recebidas",
+                                                                  PorCompetencia="False", exportar="csv")
+                if len(l) >= 8]
 
     def xml_nfe(self, de, ate) -> bytes:
         if not self.logado:
@@ -256,7 +246,7 @@ def _f(txt: str) -> float | None:
 # ---------------------------------------------------------------- escrita na planilha
 # aba -> (linha onde começam os dados, tipo de cada coluna: s=texto, n=número, d=data)
 ABAS = {
-    "BD NF stock CTE": (3, "ssssssssssssnn"),
+    "BD NF stock CTE": (3, "ssssssssssnn"),
     "BD NF stock NFSE": (3, "sssssnss"),
     "BD NF stock NF": (3, "sssssssssn"),
     "BD de CFOP": (3, "nssdsn"),
@@ -368,6 +358,10 @@ def _reescrever_aba(xml: str, inicio: int, tipos: str, linhas: list[list]) -> st
         ultimo = max(ultimo, len(tipos) + len(extras))
         hid = ' hidden="1"' if oculta else ""
         novas.append(f'<row r="{r}"{attr_lin}{hid}>{"".join(cel)}</row>')
+    if not linhas and modelo:  # mantém uma linha vazia formatada para servir de modelo na próxima vez
+        cel = [f'<c r="{_col(ci)}{inicio}"{estilos.get(_col(ci), "")}/>' for ci in range(len(tipos))]
+        cel += [f'<c r="{col}{inicio}"{estilos[col]}/>' for col in extras]
+        novas.append(f'<row r="{inicio}"{attr_lin}>{"".join(cel)}</row>')
     novo = xml[:i] + abre + "".join(cab) + "".join(novas) + "</sheetData>" + xml[j:]
     fim = inicio + len(linhas) - 1 if linhas else inicio
     ult_col = _col(max(len(tipos), ultimo) - 1)
@@ -409,9 +403,8 @@ def preencher_planilha(xlsx: bytes, bds: dict[str, list[list]]) -> bytes:
 def buscar_bds(cnpj: str, senha: str, de: date, ate: date, dest_nome: str = "") -> dict[str, list[list]]:
     nf = NFStock(cnpj, senha)
     nf.entrar()
-    doc = _fmt_doc(cnpj)
     return {
-        "BD NF stock CTE": nf.cte(de, ate, doc, dest_nome),
+        "BD NF stock CTE": nf.cte(de, ate),
         "BD NF stock NFSE": nf.nfse(de, ate),
         "BD NF stock NF": nf.nfe(de, ate),
         "BD de CFOP": nf.cfop(de, ate),
@@ -422,7 +415,7 @@ def buscar_bds(cnpj: str, senha: str, de: date, ate: date, dest_nome: str = "") 
 
 def resumo(bds: dict[str, list[list]]) -> list[tuple[str, int, float]]:
     """(aba, quantidade de linhas, soma da última coluna de valor)"""
-    col_valor = {"BD NF stock CTE": 13, "BD NF stock NFSE": 5, "BD NF stock NF": 9, "BD de CFOP": 5,
+    col_valor = {"BD NF stock CTE": 11, "BD NF stock NFSE": 5, "BD NF stock NF": 9, "BD de CFOP": 5,
                  "BD emitidas": 8, "BD arquivo PDF": 9}
     out = []
     for aba, linhas in bds.items():
