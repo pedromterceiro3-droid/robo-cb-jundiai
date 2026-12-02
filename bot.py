@@ -1086,6 +1086,7 @@ async def oc_concluida(bot, num, extra=None):
     await oc_baixa_privado(bot, num)
     if oc_cfg().get("apagar_ao_concluir", True):
         await oc_limpar_grupo(bot, num, extra)
+    await oc_atualizar_listas(bot)
 
 
 def oc_resolver(dados: dict, num: str, quem: str) -> dict | None:
@@ -2256,6 +2257,7 @@ async def oc_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         await q.answer(f"#{num} em andamento")
         aviso = f"🟡 Ocorrência #{num} em andamento – {esc(quem)}"
+        await oc_atualizar_listas(context.bot)
     else:
         o = oc_resolver(dados, num, quem)
         if not o:
@@ -2279,7 +2281,15 @@ async def oc_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         m = q.message
         texto_atual = m.text or m.caption or ""
-        if texto_atual.startswith("#") or texto_atual.startswith("📌"):  # cartão ou registro
+        if "Baixar ocorrência" in texto_atual:  # cartão aberto pela lista: mantém a pergunta
+            novo = oc_cartao(o) + f"\n\n<b>Baixar ocorrência #{num}?</b>"
+            if m.photo:
+                await q.edit_message_caption(caption=limpar_texto(novo)[:1024], parse_mode=ParseMode.HTML,
+                                             reply_markup=kb_baixar_oc(num, o))
+            else:
+                await q.edit_message_text(limpar_texto(novo), parse_mode=ParseMode.HTML,
+                                          reply_markup=kb_baixar_oc(num, o), disable_web_page_preview=True)
+        elif texto_atual.startswith("#") or texto_atual.startswith("📌"):  # cartão ou registro
             if m.photo:
                 await q.edit_message_caption(caption=limpar_texto(oc_cartao(o))[:1024], parse_mode=ParseMode.HTML,
                                              reply_markup=botao_oc(num, o))
@@ -2379,21 +2389,135 @@ def oc_cabecalho_lista() -> str:
     return topo.replace("\n\n<i>Use os botões abaixo para atualizar cada ocorrência.</i>", "")
 
 
+def _oc_idade(o: dict, agora: datetime) -> tuple[str, int]:
+    dias = (agora.date() - datetime.fromisoformat(o["criada"]).date()).days
+    return ("hoje" if dias == 0 else ("1 dia" if dias == 1 else f"{dias} dias")), dias
+
+
+def _oc_resumo(o: dict, n: int) -> str:
+    t = " ".join((o.get("texto") or "").split()) or "(só foto)"
+    return t if len(t) <= n else t[:n - 1].rstrip() + "…"
+
+
+def oc_texto_farol() -> tuple[str, InlineKeyboardMarkup | None]:
+    """Lista de pendências numa mensagem só, no estilo do farol do bar, com um botão por ocorrência."""
+    dados = oc_dados()
+    agora = datetime.now(FUSO)
+    abertas = sorted([o for o in dados["itens"].values() if not o.get("resolvida")], key=lambda o: o["num"])
+    ontem = (agora - timedelta(days=1)).date().isoformat()
+    concl_ontem = sum(1 for o in dados["itens"].values()
+                      if o.get("resolvida") and o["resolvida"]["em"][:10] == ontem)
+    novas_ontem = sum(1 for o in dados["itens"].values() if o["criada"][:10] == ontem)
+    pend = [o for o in abertas if not o.get("andamento")]
+    andam = [o for o in abertas if o.get("andamento")]
+    L = [f"🚦 <b>PENDÊNCIAS DA MANUTENÇÃO</b> (atualizado {agora:%d/%m %H:%M})", ""]
+    if not abertas:
+        L += ["Nenhuma ocorrência em aberto ✅"]
+    else:
+        L.append(f"Pendentes: <b>{len(pend)}</b> 🔴 · Em andamento: <b>{len(andam)}</b> 🟡")
+    L.append(f"Ontem: {plural(novas_ontem, 'nova')}, {plural(concl_ontem, 'concluída')}")
+    limite = int(oc_cfg().get("dias_alerta", 7))
+    for titulo, grupo, bola in (("PENDENTES", pend, "🔴"), ("EM ANDAMENTO", andam, "🟡")):
+        if not grupo:
+            continue
+        L += ["", f"<b>{titulo}</b>"]
+        for o in grupo:
+            idade, dias = _oc_idade(o, agora)
+            extra = f" · {esc(o['andamento']['por'].split()[0])}" if o.get("andamento") else ""
+            atraso = " ⚠️" if dias >= limite else ""
+            # emoji no FIM da linha (no começo o Telegram do usuário junta as linhas)
+            L.append(f"<b>#{o['num']}</b> {esc(_oc_resumo(o, 70))} · <i>{idade}{extra}</i> {bola}{atraso}")
+    if not abertas:
+        return "\n".join(L), None
+    L += ["", "<i>Toque numa ocorrência para ver a foto e dar baixa.</i>"]
+    bts = []
+    for o in (pend + andam)[:60]:
+        bola = "🟡" if o.get("andamento") else "🔴"
+        bts.append([InlineKeyboardButton(f"{bola} #{o['num']} {_oc_resumo(o, 38)}", callback_data=f"ocl|v|{o['num']}")])
+    bts.append([InlineKeyboardButton("📷 Ver todas com fotos", callback_data="ocl|fotos")])
+    return "\n".join(L), InlineKeyboardMarkup(bts)
+
+
+def _oc_guardar_lista(r):
+    if r is None or TESTE.get():
+        return
+    dados = oc_dados()
+    lst = [x for x in dados.get("listas", []) if x[2] == datetime.now(FUSO).date().isoformat()]
+    lst.append([int(r.chat.id), r.message_id, datetime.now(FUSO).date().isoformat()])
+    dados["listas"] = lst[-20:]
+    gravar(ARQ_OCORR, dados)
+
+
+async def oc_atualizar_listas(bot):
+    """Depois de uma baixa/andamento, redesenha as listas de hoje que já foram enviadas."""
+    dados = oc_dados()
+    lst = dados.get("listas", [])
+    if not lst:
+        return
+    texto, kb = oc_texto_farol()
+    for chat, mid, _dia in lst:
+        try:
+            await bot.edit_message_text(limpar_texto(texto), chat_id=chat, message_id=mid, parse_mode=ParseMode.HTML,
+                                        reply_markup=kb, disable_web_page_preview=True)
+        except Exception as e:
+            if "not modified" not in str(e).lower():
+                log.info("Não atualizei a lista de pendências %s/%s: %s", chat, mid, e)
+
+
 async def oc_enviar_lista(bot, chat, thread=None):
     if not chat:
         return
+    texto, kb = oc_texto_farol()
+    r = await enviar(bot, chat, texto, message_thread_id=thread, **({"reply_markup": kb} if kb else {}))
+    _oc_guardar_lista(r)
+
+
+async def oc_enviar_cartoes(bot, chat, thread=None):
+    """📷 Ver todas com fotos: um cartão por ocorrência (foto + texto + botões), como era antes."""
     dados = oc_dados()
     abertas = sorted([o for o in dados["itens"].values() if not o.get("resolvida")], key=lambda o: o["num"])
-    cab = oc_cabecalho_lista()
-    if abertas:
-        cab += "\n\n<i>Cada ocorrência vem a seguir, com os botões logo abaixo.</i>"
-    await enviar(bot, chat, cab, message_thread_id=thread)
     for o in abertas[:40]:
         r = await oc_enviar_com_foto(bot, chat, thread, o, oc_cartao(o), botao_oc(o["num"], o))
         oc_lembrar_msg(o["num"], r)
     if len(abertas) > 40:
-        await enviar(bot, chat, f"… e mais {len(abertas) - 40} ocorrências. Use /pendencias para ver.",
-                     message_thread_id=thread)
+        await enviar(bot, chat, f"… e mais {len(abertas) - 40} ocorrências.", message_thread_id=thread)
+
+
+def kb_baixar_oc(num, o) -> InlineKeyboardMarkup:
+    linhas = [[InlineKeyboardButton("✅ Sim, baixar", callback_data=f"oc|{num}"),
+               InlineKeyboardButton("❌ Não", callback_data=f"ocl|n|{num}")]]
+    if not o.get("andamento"):
+        linhas.append([InlineKeyboardButton("🟡 Marcar em andamento", callback_data=f"oca|{num}")])
+    return InlineKeyboardMarkup(linhas)
+
+
+async def oc_botao_lista(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Botões da lista de pendências: ver uma ocorrência (foto + "Baixar?"), Não, ver todas com fotos."""
+    q = update.callback_query
+    partes = q.data.split("|")
+    m = q.message
+    thread = m.message_thread_id if getattr(m, "is_topic_message", False) else None
+    if partes[1] == "fotos":
+        await q.answer("Enviando as ocorrências com fotos…")
+        await oc_enviar_cartoes(context.bot, m.chat.id, thread)
+        return
+    num = partes[2]
+    if partes[1] == "n":
+        await q.answer("Ok, ocorrência continua em aberto.")
+        try:
+            await m.delete()
+        except Exception:
+            pass
+        return
+    o = oc_dados()["itens"].get(str(num))
+    if not o or o.get("resolvida"):
+        await q.answer("Essa ocorrência já foi concluída.", show_alert=True)
+        await oc_atualizar_listas(context.bot)
+        return
+    await q.answer()
+    texto = oc_cartao(o) + f"\n\n<b>Baixar ocorrência #{num}?</b>"
+    r = await oc_enviar_com_foto(context.bot, m.chat.id, thread, o, texto, kb_baixar_oc(num, o))
+    oc_lembrar_msg(num, r)
 
 
 async def oc_publicar_lista(context: ContextTypes.DEFAULT_TYPE):
@@ -4379,12 +4503,37 @@ async def tg_enviar(bot, texto, **kw):
     return await enviar(bot, gid, texto, message_thread_id=top, **kw)
 
 
+ARQ_TG_AVISO = DADOS / "tagme_aviso.json"
+
+
 async def tg_erro(bot, e):
+    """Avisa o gestor só na 1ª falha (e de novo se passar 6 h); a pausa do login não gera aviso.
+    O controle fica gravado em arquivo porque cada rodada do GitHub é um processo novo."""
     log.warning("Tagme: %s", e)
     import time as _t
-    if _t.time() - _TG_ULTIMO_ERRO[0] > 3600:  # no máximo 1 aviso por hora
-        _TG_ULTIMO_ERRO[0] = _t.time()
-        await enviar(bot, CFG.get("gestor_chat_id"), f"⚠️ Robô não conseguiu consultar a Tagme: {esc(e)}")
+    from tagme import TagmePausa
+    if isinstance(e, TagmePausa):
+        return
+    st = ler(ARQ_TG_AVISO, {})
+    agora = _t.time()
+    if st.get("com_erro") and agora - st.get("avisado_em", 0) < 6 * 3600:
+        return
+    st.update({"com_erro": True, "avisado_em": agora})
+    gravar(ARQ_TG_AVISO, st)
+    falha = TG.estado_falha() if TG and hasattr(TG, "estado_falha") else {}
+    prox = ""
+    if falha.get("pausa_ate"):
+        prox = "\nVou tentar de novo às " + datetime.fromtimestamp(falha["pausa_ate"], FUSO).strftime("%H:%M") + \
+               " (e aviso quando voltar)."
+    await enviar(bot, CFG.get("gestor_chat_id"), f"⚠️ Robô não conseguiu consultar a Tagme: {esc(e)}{prox}")
+
+
+async def tg_ok(bot):
+    """Chamar depois de uma consulta que deu certo: avisa uma vez que a Tagme voltou."""
+    st = ler(ARQ_TG_AVISO, {})
+    if st.get("com_erro"):
+        gravar(ARQ_TG_AVISO, {"com_erro": False})
+        await enviar(bot, CFG.get("gestor_chat_id"), "✅ A consulta da Tagme voltou a funcionar.")
 
 
 def fila_ativa(itens):
@@ -4400,6 +4549,7 @@ async def vigiar_fila(context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         await tg_erro(context.bot, e)
         return
+    await tg_ok(context.bot)
     na_fila = fila_ativa(itens)
     estado = ler(ARQ_FILA, {})
     d = hoje().isoformat()
@@ -4716,6 +4866,7 @@ async def resumo_tagme(context: ContextTypes.DEFAULT_TYPE, chat_destino=None, th
                 await enviar(context.bot, chat_destino, f"Erro ao consultar a Tagme: {esc(e)}",
                              message_thread_id=thread)
             return
+        await tg_ok(context.bot)
         kb = botoes_tagme(m if m in ("hoje", "amanha") else "")
         if chat_destino:
             await enviar(context.bot, chat_destino, texto, message_thread_id=thread, reply_markup=kb)
@@ -5872,6 +6023,7 @@ def montar_app(token: str) -> Application:
     app.add_handler(CommandHandler("testar_lembrete", cmd_testar_lembrete))
     app.add_handler(CallbackQueryHandler(oc_botao, pattern=r"^oca?\|"))
     app.add_handler(CallbackQueryHandler(oc_botao_pergunta, pattern=r"^ocq\|"))
+    app.add_handler(CallbackQueryHandler(oc_botao_lista, pattern=r"^ocl\|"))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & ~filters.COMMAND, mensagem_grupo))
     app.add_handler(CommandHandler("alerta", cmd_alerta))
     app.add_handler(CommandHandler("conferir", cmd_conferir))

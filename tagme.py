@@ -70,6 +70,10 @@ def _total(resp):
     return None
 
 
+class TagmePausa(RuntimeError):
+    """Login da Tagme em pausa depois de uma recusa (não insistir a cada 5 minutos)."""
+
+
 class Tagme:
     def __init__(self, email: str, senha: str, venue_id: str, arquivo_sessao=None,
                  venue_slug: str = "coco-bambu-jundiai"):
@@ -83,10 +87,14 @@ class Tagme:
                                           "Referer": "https://apps.tagme.com.br/",
                                           "X-Venue-Id": venue_id, "X-Venue-Slug": venue_slug})
         self._campos_logados = set()
+        self.falhas, self.pausa_ate, self.ultimo_erro = 0, 0.0, ""
         try:
             d = json.loads(open(arquivo_sessao, encoding="utf-8").read())
             if d.get("email") == email:
                 self.token, self.refresh = d.get("token"), d.get("refresh")
+                self.falhas = int(d.get("falhas", 0))
+                self.pausa_ate = float(d.get("pausa_ate", 0))
+                self.ultimo_erro = d.get("ultimo_erro", "")
         except Exception:
             pass
 
@@ -95,7 +103,9 @@ class Tagme:
         if self.arquivo_sessao:
             try:
                 with open(self.arquivo_sessao, "w", encoding="utf-8") as f:
-                    json.dump({"email": self.email, "token": self.token, "refresh": self.refresh}, f)
+                    json.dump({"email": self.email, "token": self.token, "refresh": self.refresh,
+                               "falhas": self.falhas, "pausa_ate": self.pausa_ate,
+                               "ultimo_erro": self.ultimo_erro}, f)
             except Exception:
                 pass
 
@@ -108,11 +118,32 @@ class Tagme:
         self._salvar()
 
     def login(self):
+        agora = time.time()
+        if agora < self.pausa_ate:
+            raise TagmePausa(f"login em pausa até {time.strftime('%H:%M', time.gmtime(self.pausa_ate - 3 * 3600))} "
+                             f"(último erro: {self.ultimo_erro})")
         try:
-            self._login_direto()
+            try:
+                self._login_direto()
+            except Exception as e:
+                log.info("Tagme: login direto não funcionou (%s); tentando pelo Portal de acesso", str(e)[:120])
+                self._login_sso()
         except Exception as e:
-            log.info("Tagme: login direto não funcionou (%s); tentando pelo Portal de acesso", str(e)[:120])
-            self._login_sso()
+            # Recusou: espera 30 min, depois 1 h, 2 h, até 4 h antes de tentar de novo.
+            # Insistir a cada rodada (5 em 5 min) faz o firewall da Tagme bloquear o robô ainda mais.
+            self.falhas += 1
+            self.pausa_ate = agora + 60 * min(30 * 2 ** (self.falhas - 1), 240)
+            self.ultimo_erro = str(e)[:200]
+            self.token = None
+            self._salvar()
+            raise
+        if self.falhas:
+            log.info("Tagme: voltou a funcionar depois de %s falha(s)", self.falhas)
+        self.falhas, self.pausa_ate, self.ultimo_erro = 0, 0.0, ""
+        self._salvar()
+
+    def estado_falha(self) -> dict:
+        return {"falhas": self.falhas, "pausa_ate": self.pausa_ate, "ultimo_erro": self.ultimo_erro}
 
     def _checar_mfa(self, dados):
         if _procurar(dados, "challengeToken") or (isinstance(dados, dict) and (
@@ -169,7 +200,10 @@ class Tagme:
             ultimo = r
             if r.status_code not in (400, 422):
                 break
-        raise RuntimeError(f"a Tagme recusou a troca do código ({ultimo.status_code}): {ultimo.text[:150]}")
+        txt = ultimo.text or ""
+        if ultimo.status_code == 403 and ("<html" in txt.lower() or txt.lstrip().lower().startswith("<!doctype")):
+            raise RuntimeError("o servidor da Tagme bloqueou o acesso do robô (403 do firewall, não é senha errada)")
+        raise RuntimeError(f"a Tagme recusou a troca do código ({ultimo.status_code}): {txt[:150]}")
 
     def renovar(self):
         if self.refresh:
