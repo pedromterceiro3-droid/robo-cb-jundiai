@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>Pendências · CB Jundiaí</title>
+<style>
+  :root{
+    --bg:#f4f1ea; --card:#fffdf8; --ink:#1d1b16; --mute:#6f695c; --line:#e3ddd0;
+    --red:#c8372d; --orange:#d9822b; --yellow:#c9a227; --green:#3f8f5a; --star:#b8860b; --accent:#1f4d3a;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{ --bg:#14130f; --card:#1d1b16; --ink:#efe9dc; --mute:#a39c8c; --line:#2f2c24;
+           --red:#e5584d; --orange:#eb9a4a; --yellow:#dcbc4a; --green:#5fb37a; --star:#e0b43c; --accent:#7cc4a0; }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+       padding:max(16px,env(safe-area-inset-top)) 16px 40px}
+  .wrap{max-width:860px;margin:0 auto}
+  header{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin:6px 0 18px}
+  h1{font-size:26px;letter-spacing:-.02em;margin:0;font-weight:750}
+  .sub{color:var(--mute);font-size:13px;margin-top:2px}
+  .btn{border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:10px;padding:8px 12px;font-size:13px;cursor:pointer;text-decoration:none;white-space:nowrap}
+  .kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:16px}
+  .kpi{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 14px}
+  .kpi b{display:block;font-size:28px;line-height:1.1;font-variant-numeric:tabular-nums}
+  .kpi span{color:var(--mute);font-size:12px}
+  .kpi.red b{color:var(--red)} .kpi.orange b{color:var(--orange)} .kpi.green b{color:var(--green)}
+  .tools{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+  .tools input{flex:1;min-width:180px;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:10px;padding:9px 12px;font-size:14px}
+  .chip{border:1px solid var(--line);background:transparent;color:var(--mute);border-radius:999px;padding:6px 11px;font-size:13px;cursor:pointer}
+  .chip.on{background:var(--accent);border-color:var(--accent);color:var(--bg)}
+  section{margin:18px 0}
+  section h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--mute);margin:0 0 8px;display:flex;gap:8px;align-items:center}
+  section h2 .n{background:var(--line);color:var(--ink);border-radius:999px;padding:0 8px;font-size:12px;letter-spacing:0}
+  .item{display:grid;grid-template-columns:6px 1fr auto;gap:12px;align-items:center;background:var(--card);border:1px solid var(--line);
+        border-radius:12px;padding:11px 14px 11px 0;margin-bottom:8px;overflow:hidden}
+  .bar{align-self:stretch;border-radius:0 4px 4px 0;background:var(--line)}
+  .t{font-weight:560}
+  .meta{color:var(--mute);font-size:12.5px;margin-top:2px;display:flex;gap:10px;flex-wrap:wrap}
+  .due{font-size:12.5px;font-weight:650;white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--mute)}
+  .late .bar{background:var(--red)} .late .due{color:var(--red)}
+  .today .bar{background:var(--orange)} .today .due{color:var(--orange)}
+  .soon .bar{background:var(--yellow)} .soon .due{color:var(--yellow)}
+  .later .bar{background:var(--green)} .later .due{color:var(--green)}
+  .done{opacity:.62} .done .t{text-decoration:line-through} .done .bar{background:var(--green)}
+  .star{color:var(--star)}
+  .empty{color:var(--mute);background:var(--card);border:1px dashed var(--line);border-radius:12px;padding:14px;text-align:center}
+  .msg{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px;text-align:center;color:var(--mute);margin-top:30px}
+  footer{color:var(--mute);font-size:12px;margin-top:26px;text-align:center}
+  @media (max-width:560px){ .kpis{grid-template-columns:repeat(2,1fr)} h1{font-size:22px} }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Pendências</h1>
+      <div class="sub" id="sub">Carregando…</div>
+    </div>
+    <div style="display:flex;gap:8px">
+      <button class="btn" id="atualizar" title="Buscar de novo">↻ Atualizar</button>
+      <a class="btn" id="tg" href="https://t.me/LKJUNDBOT" rel="noopener">Abrir no Telegram</a>
+    </div>
+  </header>
+  <div id="app"></div>
+  <footer>Os dados chegam criptografados e só abrem com a chave deste link. Para criar ou concluir tarefas, use /todo no robô.</footer>
+</div>
+<script>
+(() => {
+  const REPO = "pedromterceiro3-droid/robo-cb-jundiai";
+  const URL_DADOS = `https://raw.githubusercontent.com/${REPO}/estado/todo.enc`;
+  const app = document.getElementById("app"), sub = document.getElementById("sub");
+  let dados = null, filtroCat = "", busca = "";
+
+  const b64 = s => { s = s.replace(/-/g, "+").replace(/_/g, "/"); while (s.length % 4) s += "=";
+    return Uint8Array.from(atob(s), c => c.charCodeAt(0)); };
+  const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+  const chave = new URLSearchParams(location.hash.slice(1)).get("k");
+
+  async function carregar() {
+    if (!chave) { app.innerHTML = `<div class="msg">Link sem chave. Peça o link no robô com <b>/todo_link</b>.</div>`; sub.textContent = ""; return; }
+    try {
+      const r = await fetch(`${URL_DADOS}?t=${Date.now()}`, {cache: "no-store"});
+      if (!r.ok) throw new Error(r.status === 404 ? "O robô ainda não publicou as tarefas." : "Erro " + r.status);
+      const buf = new Uint8Array(await r.arrayBuffer());
+      if (new TextDecoder().decode(buf.slice(0, 5)) !== "TODO1") throw new Error("Arquivo inválido.");
+      const key = await crypto.subtle.importKey("raw", b64(chave), "AES-GCM", false, ["decrypt"]);
+      const plano = await crypto.subtle.decrypt({name: "AES-GCM", iv: buf.slice(5, 17), additionalData: new TextEncoder().encode("todo1")}, key, buf.slice(17));
+      dados = JSON.parse(new TextDecoder().decode(plano));
+      desenhar();
+    } catch (e) {
+      const m = e.name === "OperationError" ? "Este link não abre mais (a chave foi trocada). Peça o novo com <b>/todo_link</b> no robô." : esc(e.message);
+      app.innerHTML = `<div class="msg">${m}</div>`; sub.textContent = "";
+    }
+  }
+
+  const dia = iso => new Date(iso + "T12:00:00");
+  const fmt = iso => dia(iso).toLocaleDateString("pt-BR", {day: "2-digit", month: "2-digit"});
+  function situ(i, hoje) {
+    if (i.feito) return ["done", "concluída " + fmt(i.feito.em.slice(0, 10))];
+    if (!i.prazo) return ["", "sem prazo"];
+    const d = Math.round((dia(i.prazo) - dia(hoje)) / 864e5);
+    if (d < 0) return ["late", d === -1 ? "venceu ontem" : `atrasada ${-d} dias`];
+    if (d === 0) return ["today", "vence hoje"];
+    if (d === 1) return ["soon", "amanhã"];
+    return [d <= 3 ? "soon" : "later", "até " + fmt(i.prazo)];
+  }
+  function linha(i, hoje) {
+    const [cls, due] = situ(i, hoje);
+    const meta = [i.cat ? "#" + esc(i.cat) : "", "criada " + fmt(i.criado.slice(0, 10))].filter(Boolean).join(" · ");
+    return `<div class="item ${cls}"><div class="bar"></div>
+      <div><div class="t">${i.alta ? '<span class="star" title="Prioridade alta">★</span> ' : ""}${esc(i.texto)}</div>
+      <div class="meta"><span>Nº ${i.id}</span><span>${meta}</span></div></div>
+      <div class="due">${esc(due)}</div></div>`;
+  }
+  function secao(titulo, itens, hoje, vazio) {
+    if (!itens.length && !vazio) return "";
+    return `<section><h2>${titulo} <span class="n">${itens.length}</span></h2>${
+      itens.length ? itens.map(i => linha(i, hoje)).join("") : `<div class="empty">${vazio}</div>`}</section>`;
+  }
+
+  function desenhar() {
+    const hoje = dados.hoje;
+    const casa = i => (!filtroCat || i.cat === filtroCat) && (!busca || i.texto.toLowerCase().includes(busca));
+    const todos = dados.itens.filter(casa);
+    const ordem = (a, b) => (b.alta - a.alta) || (a.prazo || "9999").localeCompare(b.prazo || "9999") || a.id - b.id;
+    const ab = todos.filter(i => !i.feito).sort(ordem);
+    const atras = ab.filter(i => i.prazo && i.prazo < hoje);
+    const hj = ab.filter(i => i.prazo === hoje);
+    const prox = ab.filter(i => i.prazo && i.prazo > hoje && Math.round((dia(i.prazo) - dia(hoje)) / 864e5) <= 7);
+    const depois = ab.filter(i => i.prazo && Math.round((dia(i.prazo) - dia(hoje)) / 864e5) > 7);
+    const sem = ab.filter(i => !i.prazo);
+    const semana = new Date(dia(hoje) - 7 * 864e5).toISOString().slice(0, 10);
+    const feitas = todos.filter(i => i.feito && i.feito.em.slice(0, 10) >= semana)
+                        .sort((a, b) => b.feito.em.localeCompare(a.feito.em));
+    const cats = [...new Set(dados.itens.map(i => i.cat).filter(Boolean))].sort();
+    sub.textContent = "Atualizado " + new Date(dados.gerado).toLocaleString("pt-BR", {day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"});
+    app.innerHTML = `
+      <div class="kpis">
+        <div class="kpi"><b>${ab.length}</b><span>abertas</span></div>
+        <div class="kpi red"><b>${atras.length}</b><span>atrasadas</span></div>
+        <div class="kpi orange"><b>${hj.length}</b><span>vencem hoje</span></div>
+        <div class="kpi green"><b>${feitas.length}</b><span>concluídas em 7 dias</span></div>
+      </div>
+      <div class="tools">
+        <input id="busca" type="search" placeholder="Buscar tarefa…" value="${esc(busca)}">
+        ${cats.length ? `<button class="chip ${!filtroCat ? "on" : ""}" data-cat="">Todas</button>` +
+          cats.map(c => `<button class="chip ${filtroCat === c ? "on" : ""}" data-cat="${esc(c)}">#${esc(c)}</button>`).join("") : ""}
+      </div>
+      ${secao("Atrasadas", atras, hoje)}
+      ${secao("Hoje", hj, hoje)}
+      ${secao("Próximos 7 dias", prox, hoje)}
+      ${secao("Mais pra frente", depois, hoje)}
+      ${secao("Sem prazo", sem, hoje)}
+      ${!ab.length ? `<div class="msg">Nada pendente ✓</div>` : ""}
+      ${secao("Concluídas nos últimos 7 dias", feitas, hoje)}`;
+    const inp = document.getElementById("busca");
+    inp.addEventListener("input", e => { busca = e.target.value.trim().toLowerCase(); const p = inp.selectionStart; desenhar();
+      const n = document.getElementById("busca"); n.focus(); n.setSelectionRange(p, p); });
+    app.querySelectorAll(".chip").forEach(b => b.onclick = () => { filtroCat = b.dataset.cat; desenhar(); });
+  }
+
+  document.getElementById("atualizar").onclick = carregar;
+  carregar();
+  setInterval(carregar, 120000);
+})();
+</script>
+</body>
+</html>
