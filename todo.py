@@ -448,6 +448,40 @@ async def cmd_todo_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
         disable_web_page_preview=True)
 
 
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE, arg: str) -> bool:
+    """Links do dashboard: t.me/robo?start=td_c_3 (concluir), td_v_3 (abrir), td_novo, td_lista."""
+    m = update.effective_message
+    if not autorizado(update.effective_user.id) or m.chat.type != "private":
+        return False
+    p = arg.split("_")
+    if len(p) >= 2 and p[1] == "novo":
+        r = await m.reply_text(B.limpar_texto(_PEDIDOS["novo"]), parse_mode=ParseMode.HTML,
+                               reply_markup=ForceReply(selective=True, input_field_placeholder="Nova tarefa"))
+        d = dados()
+        d.setdefault("pedidos", {})[str(r.message_id)] = {"acao": "novo", "n": ""}
+        gravar(d)
+        return True
+    if len(p) >= 3 and p[2].isdigit():
+        d = dados()
+        i = d["itens"].get(p[2])
+        if not i:
+            await m.reply_text("Essa tarefa não existe mais.")
+            return True
+        if p[1] == "c" and not i.get("feito"):
+            i["feito"] = {"em": datetime.now(B.FUSO).isoformat(timespec="minutes"), "por": update.effective_user.full_name}
+            gravar(d)
+            publicar()
+            t, kb = texto_lista()
+            await m.reply_text(B.limpar_texto(f"✅ Tarefa {i['id']} concluída: {B.esc(_curto(i['texto'], 60))}\n\n" + t),
+                               parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
+            return True
+        await m.reply_text(B.limpar_texto(texto_item(i)), parse_mode=ParseMode.HTML, reply_markup=kb_item(i))
+        return True
+    t, kb = texto_lista()
+    await m.reply_text(B.limpar_texto(t), parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
+    return True
+
+
 def registrar_handlers(app):
     app.add_handler(CommandHandler(["todo", "tarefa", "tarefas"], cmd_todo))
     app.add_handler(CommandHandler("todo_link", cmd_todo_link))

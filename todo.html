@@ -45,6 +45,10 @@
   .today .bar{background:var(--orange)} .today .due{color:var(--orange)}
   .soon .bar{background:var(--yellow)} .soon .due{color:var(--yellow)}
   .later .bar{background:var(--green)} .later .due{color:var(--green)}
+  .acts{display:flex;gap:6px;justify-content:flex-end;margin-top:6px}
+  .acts a{font-size:12px;text-decoration:none;border:1px solid var(--line);border-radius:8px;padding:3px 8px;color:var(--ink);background:transparent;white-space:nowrap}
+  .acts a.ok{border-color:var(--green);color:var(--green)}
+  .right{text-align:right}
   .done{opacity:.62} .done .t{text-decoration:line-through} .done .bar{background:var(--green)}
   .star{color:var(--star)}
   .empty{color:var(--mute);background:var(--card);border:1px dashed var(--line);border-radius:12px;padding:14px;text-align:center}
@@ -62,15 +66,17 @@
     </div>
     <div style="display:flex;gap:8px">
       <button class="btn" id="atualizar" title="Buscar de novo">↻ Atualizar</button>
-      <a class="btn" id="tg" href="https://t.me/LKJUNDBOT" rel="noopener">Abrir no Telegram</a>
+      <a class="btn" id="novo" href="https://t.me/LKJUNDBOT?start=td_novo" rel="noopener">＋ Nova tarefa</a>
     </div>
   </header>
   <div id="app"></div>
-  <footer>Os dados chegam criptografados e só abrem com a chave deste link. Para criar ou concluir tarefas, use /todo no robô.</footer>
+  <footer>Os dados chegam criptografados e só abrem com a chave deste link. Os botões abrem o robô no Telegram, que grava a mudança; o painel mostra em até 5 minutos.</footer>
 </div>
 <script>
 (() => {
   const REPO = "pedromterceiro3-droid/robo-cb-jundiai";
+  const BOT = "LKJUNDBOT";
+  const tg = arg => `https://t.me/${BOT}?start=${arg}`;
   const URL_DADOS = `https://raw.githubusercontent.com/${REPO}/estado/todo.enc`;
   const app = document.getElementById("app"), sub = document.getElementById("sub");
   let dados = null, filtroCat = "", busca = "";
@@ -114,7 +120,9 @@
     return `<div class="item ${cls}"><div class="bar"></div>
       <div><div class="t">${i.alta ? '<span class="star" title="Prioridade alta">★</span> ' : ""}${esc(i.texto)}</div>
       <div class="meta"><span>Nº ${i.id}</span><span>${meta}</span></div></div>
-      <div class="due">${esc(due)}</div></div>`;
+      <div class="right"><div class="due">${esc(due)}</div>${i.feito ? "" :
+        `<div class="acts"><a href="${tg("td_v_" + i.id)}" title="Abrir no robô para mudar prazo, prioridade ou texto">✏️ Editar</a>
+         <a class="ok" href="${tg("td_c_" + i.id)}" title="Concluir pelo robô">✓ Concluir</a></div>`}</div></div>`;
   }
   function secao(titulo, itens, hoje, vazio) {
     if (!itens.length && !vazio) return "";

@@ -671,6 +671,8 @@ async def resumo(context: ContextTypes.DEFAULT_TYPE):
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     user = update.effective_user
+    if context.args and context.args[0].startswith("td") and await TODO.start(update, context, context.args[0]):
+        return  # veio de um botão do dashboard do TO DO
     await update.message.reply_text(
         f"Olá! Sou o robô de cobrança dos checklists do Leankeep.\n\n"
         f"ID deste chat: {chat.id}\n"
