@@ -50,9 +50,12 @@ jobs:
         run: |
           if [ ! -s estado.enc ]; then echo "Nada para guardar"; exit 0; fi
           rm -rf "$RUNNER_TEMP/est" && mkdir "$RUNNER_TEMP/est" && cp estado.enc "$RUNNER_TEMP/est/"
+          if [ -s todo.enc ]; then cp todo.enc "$RUNNER_TEMP/est/"; fi   # dashboard do TO DO (criptografado)
           cd "$RUNNER_TEMP/est"
           git init -q -b estado
           git add estado.enc
+          if [ -f todo.enc ]; then git add todo.enc; fi
           git -c user.name="robo" -c user.email="robo@users.noreply.github.com" commit -q -m "estado"
           git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" estado
           echo "Dados guardados"
+
