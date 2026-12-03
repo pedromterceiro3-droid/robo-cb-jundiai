@@ -280,6 +280,11 @@ async def rodada():
             await B.BAR.tick(ctx(app))
         except Exception:
             log.exception("Erro nas rotinas do bar")
+        # TO DO: arquivo do dashboard + resumo da manhã
+        try:
+            await B.TODO.tick(app.bot)
+        except Exception:
+            log.exception("Erro no TO DO")
         # fila da Tagme
         if B.TG and B.tg_cfg().get("ativo", True):
             try:

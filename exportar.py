@@ -14,7 +14,7 @@ PASTA = Path(__file__).parent
 SAIDA = PASTA / "para_github"
 ENV = PASTA / ".env"
 ARQUIVOS = ["bot.py", "bar.py", "legado.py", "cardapio.py", "cardapio_imagem.py", "relatorio_semanal.py", "leankeep.py", "tagme.py", "config.toml", "requirements.txt",
-            "rodada.py", "cofre.py", "exportar.py", "nfstock.py", "nfs_bot.py"]
+            "rodada.py", "cofre.py", "exportar.py", "nfstock.py", "nfs_bot.py", "todo.py"]
 
 if not ENV.exists():
     raise SystemExit("ERRO: não achei o arquivo .env nesta pasta.")
@@ -41,6 +41,8 @@ if not wf.exists():
     wf = PASTA / "robo.yml"
 shutil.copy2(wf, SAIDA / ".github" / "workflows" / "robo.yml")
 shutil.copy2(wf, SAIDA / "robo.yml.txt")  # cópia para colar à mão, se precisar
+if (PASTA / "docs").exists():  # páginas do GitHub Pages (dashboard do TO DO)
+    shutil.copytree(PASTA / "docs", SAIDA / "docs")
 
 dados = PASTA / "dados"
 if dados.exists():

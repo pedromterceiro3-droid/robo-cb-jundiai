@@ -33,6 +33,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 from leankeep import Atividade, Leankeep
 import bar as BAR
 import nfs_bot as NFS
+import todo as TODO
 from tagme import Tagme
 
 PASTA = Path(__file__).parent
@@ -5858,6 +5859,8 @@ async def msg_privada(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     if not msg or not msg.text or not _eh_gestor(update):
         return
+    if msg.reply_to_message and await TODO.resposta(update, context):
+        return
     if msg.reply_to_message and await ag_resposta(update, context):
         return
     if await sg_resposta_privada(update, context):
@@ -5995,6 +5998,8 @@ def montar_app(token: str) -> Application:
     BAR.registrar_handlers(app)
     NFS.setup(_sys.modules[__name__])
     NFS.registrar_handlers(app)
+    TODO.setup(_sys.modules[__name__])
+    TODO.registrar_handlers(app)
     from telegram.ext import TypeHandler
     app.add_handler(TypeHandler(Update, guardar_pessoa), group=-1)  # guarda nome/@ de quem fala com o robô
     app.add_handler(CommandHandler("start", cmd_start))
