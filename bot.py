@@ -34,6 +34,7 @@ from leankeep import Atividade, Leankeep
 import bar as BAR
 import nfs_bot as NFS
 import todo as TODO
+import acsmart as ACS
 from tagme import Tagme
 
 PASTA = Path(__file__).parent
@@ -6002,6 +6003,8 @@ def montar_app(token: str) -> Application:
     NFS.registrar_handlers(app)
     TODO.setup(_sys.modules[__name__])
     TODO.registrar_handlers(app)
+    ACS.setup(_sys.modules[__name__])
+    ACS.registrar_handlers(app)
     from telegram.ext import TypeHandler
     app.add_handler(TypeHandler(Update, guardar_pessoa), group=-1)  # guarda nome/@ de quem fala com o robô
     app.add_handler(CommandHandler("start", cmd_start))
