@@ -65,10 +65,12 @@ def mapear() -> str:
         r = c.get(base)
         (destino / "index.html").write_bytes(r.content)
         salvos.append("index.html")
-        refs = re.findall(r"""(?:src|href)=["']([^"'#?]+\.(?:js|json|css))""", r.text, re.I)
+        refs = re.findall(r"""src=["']([^"'#?]+\.js)""", r.text, re.I)
+        # só os scripts próprios da central (src/...): serviços, controles, login
+        refs = [x for x in refs if x.lstrip("/").startswith("src/")]
         vistos = set()
         fila = list(dict.fromkeys(refs))
-        while fila and len(salvos) < 80:
+        while fila and len(salvos) < 200:
             ref = fila.pop(0)
             url = urljoin(str(r.url), ref)
             if url in vistos or not url.startswith(base):
@@ -79,9 +81,6 @@ def mapear() -> str:
                 nome = re.sub(r"[^\w.-]+", "_", url[len(base):])[:120] or "arquivo"
                 (destino / nome).write_bytes(rr.content)
                 salvos.append(nome)
-                if nome.endswith(".js"):  # módulos carregados por outros scripts
-                    for m in re.findall(r"""["'](\.?/?[\w./-]+\.js)["']""", rr.text):
-                        fila.append(urljoin(url, m))
             except Exception as e:
                 erros.append(f"{ref}: {e}")
     return (f"📁 Salvei {len(salvos)} arquivo(s) da central em {destino}"
