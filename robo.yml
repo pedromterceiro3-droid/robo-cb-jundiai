@@ -68,3 +68,7 @@ jobs:
           git -c user.name="robo" -c user.email="robo@users.noreply.github.com" commit -q -m "estado"
           git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" estado
           echo "Dados guardados"
+
+      - name: Apagar senhas do disco
+        if: always()
+        run: rm -f .env   # no notebook a pasta de trabalho fica guardada; o .env (senhas) não deve ficar

@@ -98,6 +98,96 @@ async def cmd_ac_mapa(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(txt)
 
 
+class Central:
+    """Sessão na central AC Manager 5 (mesmos endereços que a tela da central usa).
+    Login: POST /auth  ·  aparelhos: POST /api/wapi/pm/get_cpoint_all  ·  comando: POST /api/wapi/ps/set_values
+    erros: GET /api/db/alarm/get_errors_of_device  ·  sair: DELETE /auth"""
+
+    def __init__(self):
+        import os
+        import uuid
+        self.usuario = os.getenv("ACSMART_USUARIO", "")
+        self.senha = os.getenv("ACSMART_SENHA", "")
+        self.c = httpx.Client(base_url=f"https://{ip()}", verify=False, timeout=20,
+                              headers={"Content-Type": "application/json;charset=UTF-8",
+                                       "Accept": "application/json, text/plain, */*"})
+        self.guid = str(uuid.uuid4())
+        self.logado = False
+
+    def entrar(self):
+        if not self.usuario or not self.senha:
+            raise RuntimeError("faltam ACSMART_USUARIO e ACSMART_SENHA no ROBO_ENV")
+        r = self.c.post("/auth", json={"provider": "password", "username": self.usuario, "password": self.senha,
+                                       "guid": self.guid, "key": self.guid})
+        try:
+            d = r.json()
+        except Exception:
+            d = {}
+        res = d.get("result")
+        if r.status_code >= 400 or res in ("Unauthorized", "Waiting", "Duplicate", "Over"):
+            msg = {"Unauthorized": "usuário ou senha da central errados", "Waiting": "a central pediu para aguardar",
+                   "Duplicate": "esse usuário já está conectado em outro lugar",
+                   "Over": "limite de usuários conectados atingido"}.get(res, f"resposta {r.status_code}")
+            raise RuntimeError(f"a central recusou o login: {msg}")
+        self.logado = True
+        return d
+
+    def sair(self):
+        if self.logado:
+            try:
+                self.c.delete("/auth")
+            except Exception:
+                pass
+            self.logado = False
+
+    def pontos(self):
+        r = self.c.post("/api/wapi/pm/get_cpoint_all")
+        r.raise_for_status()
+        return r.json()
+
+    def erros(self):
+        r = self.c.get("/api/db/alarm/get_errors_of_device")
+        r.raise_for_status()
+        try:
+            return r.json()
+        except Exception:
+            return r.text
+
+
+def despejar() -> str:
+    """Lê (sem alterar nada) a lista de aparelhos e os erros e salva em Downloads\\ac_mapa\\dados_*.json."""
+    import json
+    import os
+    from pathlib import Path
+    destino = Path(os.path.expanduser("~")) / "Downloads" / "ac_mapa"
+    destino.mkdir(parents=True, exist_ok=True)
+    c = Central()
+    try:
+        login = c.entrar()
+        (destino / "dados_login.json").write_text(json.dumps(
+            {k: v for k, v in login.items() if k != "userInfo"}, ensure_ascii=False, indent=1), encoding="utf-8")
+        p = c.pontos()
+        (destino / "dados_pontos.json").write_text(json.dumps(p, ensure_ascii=False, indent=1), encoding="utf-8")
+        e = c.erros()
+        (destino / "dados_erros.json").write_text(json.dumps(e, ensure_ascii=False, indent=1), encoding="utf-8")
+    finally:
+        c.sair()
+    n = len(p) if isinstance(p, list) else len(p.get("cp_list", p)) if isinstance(p, dict) else "?"
+    return f"📁 Li a central: {n} ponto(s). Salvei em {destino} (dados_pontos.json, dados_erros.json)."
+
+
+async def cmd_ac_dados(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if str(update.effective_user.id) != str(B.CFG.get("gestor_chat_id")):
+        return
+    import asyncio
+    try:
+        txt = await asyncio.to_thread(despejar)
+    except Exception as e:
+        txt = f"Não consegui ler a central ⚠️ {type(e).__name__}: {str(e)[:250]}"
+    await update.effective_message.reply_text(txt)
+
+
 def registrar_handlers(app):
+    app.add_handler(CommandHandler("ac_dados", cmd_ac_dados))
     app.add_handler(CommandHandler("ac_teste", cmd_ac_teste))
     app.add_handler(CommandHandler("ac_mapa", cmd_ac_mapa))
