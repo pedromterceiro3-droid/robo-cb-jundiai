@@ -14,18 +14,28 @@ permissions:
 
 jobs:
   rodada:
-    runs-on: ubuntu-latest
+    # Onde roda: na nuvem do GitHub (padrão) ou no notebook da loja.
+    # Para usar o notebook: Settings > Secrets and variables > Actions > Variables > ROBO_RUNNER = self-hosted
+    # Para voltar para a nuvem: apague a variável ROBO_RUNNER.
+    runs-on: ${{ vars.ROBO_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash               # no notebook (Windows) usa o Git Bash
+    env:
+      PYTHONUTF8: "1"             # acentos certos também no Windows
+      PYTHONIOENCODING: utf-8
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
+        if: runner.environment == 'github-hosted'   # no notebook usa o Python instalado nele
         with:
           python-version: "3.12"
           cache: pip
 
       - name: Instalar bibliotecas
-        run: pip install -q -r requirements.txt
+        run: python -m pip install -q --disable-pip-version-check -r requirements.txt
 
       - name: Abrir dados guardados
         run: |
@@ -58,4 +68,3 @@ jobs:
           git -c user.name="robo" -c user.email="robo@users.noreply.github.com" commit -q -m "estado"
           git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" estado
           echo "Dados guardados"
-
