@@ -76,8 +76,10 @@ class TagmePausa(RuntimeError):
 
 class Tagme:
     def __init__(self, email: str, senha: str, venue_id: str, arquivo_sessao=None,
-                 venue_slug: str = "coco-bambu-jundiai"):
+                 venue_slug: str = "coco-bambu-jundiai", pedir_codigo=None):
         self.email, self.senha, self.venue_id, self.venue_slug = email, senha, venue_id, venue_slug
+        # pedir_codigo(texto) -> str: só no LOGIN_TAGME (pessoa digitando o código do autenticador)
+        self.pedir_codigo = pedir_codigo
         self.arquivo_sessao = arquivo_sessao
         self.token: str | None = None
         self.refresh: str | None = None
@@ -90,11 +92,13 @@ class Tagme:
         self.falhas, self.pausa_ate, self.ultimo_erro = 0, 0.0, ""
         try:
             d = json.loads(open(arquivo_sessao, encoding="utf-8").read())
-            if d.get("email") == email:
+            if (d.get("email") or "").strip().lower() == email.strip().lower():
                 self.token, self.refresh = d.get("token"), d.get("refresh")
                 self.falhas = int(d.get("falhas", 0))
                 self.pausa_ate = float(d.get("pausa_ate", 0))
                 self.ultimo_erro = d.get("ultimo_erro", "")
+                for k, v in (d.get("cookies") or {}).items():  # "lembrar este dispositivo" da Tagme
+                    self.http.cookies.set(k, v, domain="api.apps.tagme.com.br")
         except Exception:
             pass
 
@@ -105,7 +109,8 @@ class Tagme:
                 with open(self.arquivo_sessao, "w", encoding="utf-8") as f:
                     json.dump({"email": self.email, "token": self.token, "refresh": self.refresh,
                                "falhas": self.falhas, "pausa_ate": self.pausa_ate,
-                               "ultimo_erro": self.ultimo_erro}, f)
+                               "ultimo_erro": self.ultimo_erro,
+                               "cookies": {c.name: c.value for c in self.http.cookies.jar}}, f)
             except Exception:
                 pass
 
@@ -153,11 +158,31 @@ class Tagme:
 
     def _login_direto(self):
         log.info("Tagme: fazendo login direto")
-        r = self.http.post(API + "/auth/login", json={"email": self.email, "password": self.senha})
-        log.info("Tagme: login direto -> %s", r.status_code)
+        r = None
+        for corpo in ({"username": self.email, "password": self.senha}, {"email": self.email, "password": self.senha}):
+            r = self.http.post(API + "/auth/login", json=corpo)
+            log.info("Tagme: login direto -> %s", r.status_code)
+            if r.status_code < 300:
+                break
         if r.status_code >= 300:
             raise RuntimeError(f"{r.status_code}")
         dados = r.json()
+        base = dados.get("data") if isinstance(dados.get("data"), dict) else dados
+        if base.get("mfaRequired") and base.get("challengeToken"):
+            if not self.pedir_codigo:
+                raise RuntimeError("a Tagme pediu o código do autenticador: rode o LOGIN_TAGME no notebook "
+                                   "e digite o código uma vez")
+            metodo = "aplicativo autenticador" if base.get("method") != "otp" else \
+                f"código enviado para {base.get('maskedDestination') or 'seu contato'}"
+            codigo = self.pedir_codigo(f"Digite o código de 6 dígitos ({metodo}): ").strip()
+            corpo = {"challengeToken": base["challengeToken"], "code": codigo}
+            if base.get("trustedDeviceOffered"):
+                corpo["rememberDevice"] = int(base.get("trustedDeviceTtlDays") or 30)
+            r = self.http.post(API + "/auth/login/mfa", json=corpo)
+            log.info("Tagme: código do autenticador -> %s", r.status_code)
+            if r.status_code >= 300:
+                raise RuntimeError(f"a Tagme não aceitou o código ({r.status_code}): {r.text[:150]}")
+            dados = r.json()
         self._checar_mfa(dados)
         self._guardar(dados)
         log.info("Tagme: login OK")
@@ -179,6 +204,20 @@ class Tagme:
         campos.update({"username": self.email, "password": self.senha, "credentialId": ""})
         r = sso.post(acao, data=campos)
         log.info("Tagme: envio do login -> %s", r.status_code)
+        if r.status_code == 200 and re.search(r'name="(otp|totp)"', r.text):
+            if not self.pedir_codigo:
+                raise RuntimeError("o Portal de acesso pediu o código do autenticador: rode o LOGIN_TAGME no "
+                                   "notebook e digite o código uma vez")
+            m2 = re.search(r'<form[^>]*action="([^"]+)"', r.text)
+            campo = re.search(r'name="(otp|totp)"', r.text).group(1)
+            ocultos = dict(re.findall(r'<input[^>]*type="hidden"[^>]*name="([^"]+)"[^>]*value="([^"]*)"', r.text))
+            if campo == "totp":  # primeiro cadastro: mostra a chave para colocar no aplicativo
+                chave = ocultos.get("totpSecret", "")
+                print("\nA Tagme pediu para CADASTRAR o autenticador. No aplicativo (Google/Microsoft Authenticator),"
+                      " adicione uma conta por CHAVE e digite:\n   " + re.sub(r"(.{4})", r"\1 ", chave).strip() + "\n")
+            ocultos[campo] = self.pedir_codigo("Digite o código de 6 dígitos do autenticador: ").strip()
+            r = sso.post(urljoin(str(r.url), _html.unescape(m2.group(1))), data=ocultos)
+            log.info("Tagme: código do autenticador -> %s", r.status_code)
         destino = r.headers.get("location", "")
         if r.status_code not in (301, 302, 303) or "code=" not in destino:
             try:  # guarda a tela que voltou (sem senha) para diagnóstico, só no computador onde rodou
