@@ -70,6 +70,10 @@ if os.getenv("TAGME_EMAIL") and os.getenv("TAGME_SENHA"):
     TG = Tagme(os.environ["TAGME_EMAIL"].strip(), os.environ["TAGME_SENHA"],
                str((CFG.get("tagme") or {}).get("venue_id", "1f1a2df6-d738-6510-844a-461e7b222271")),
                arquivo_sessao=str(PASTA / "dados" / "sessao_tagme.json"))
+    # Na nuvem do GitHub a Tagme bloqueia o acesso: usa os dados que o notebook da loja entrega.
+    if os.getenv("RUNNER_ENVIRONMENT") == "github-hosted" and (CFG.get("tagme") or {}).get("via_notebook", True):
+        from tagme_local import TagmeCache
+        TG = TagmeCache()
 
 
 # ---------------- armazenamento simples ----------------

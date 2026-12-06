@@ -1,0 +1,65 @@
+"""Rodada do NOTEBOOK da loja (automação "Local", runner próprio).
+
+Só faz o que a nuvem não alcança: lê a Tagme (bloqueada para a nuvem) e grava o retrato
+criptografado local.enc, que a automação sobe para o ramo "local". Não responde o Telegram
+(quem responde é o robô principal na nuvem), então não briga com ele.
+"""
+from __future__ import annotations
+
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+PASTA = Path(__file__).resolve().parent
+GUARDA = Path(os.path.expanduser("~")) / "robo_local"   # fica no notebook entre uma rodada e outra
+GUARDA.mkdir(exist_ok=True)
+
+
+def carregar_env():
+    """Lê o segredo ROBO_ENV direto para a memória (não grava as senhas em disco)."""
+    for linha in (os.getenv("ROBO_ENV") or "").replace("\r", "").splitlines():
+        linha = linha.strip()
+        if not linha or linha.startswith("#") or "=" not in linha:
+            continue
+        k, v = linha.split("=", 1)
+        v = v.strip().strip('"').strip("'")
+        os.environ.setdefault(k.strip(), v)
+
+
+def main():
+    carregar_env()
+    import tomllib
+
+    import tagme_local as TL
+    from tagme import Tagme
+
+    saida = Path(sys.argv[1]) if len(sys.argv) > 1 else PASTA / TL.ARQ
+    cfg = tomllib.loads((PASTA / "config.toml").read_text(encoding="utf-8-sig")).get("tagme", {}) or {}
+    hoje = (datetime.now(timezone.utc) - timedelta(hours=3)).date()
+    anterior = None
+    copia = GUARDA / TL.ARQ
+    if copia.exists():
+        try:
+            anterior = TL.decifrar(copia.read_bytes())
+        except Exception:
+            anterior = None
+    if not (os.getenv("TAGME_EMAIL") and os.getenv("TAGME_SENHA")):
+        ret = {"gerado": datetime.now(timezone.utc).isoformat(), "erro": "faltam TAGME_EMAIL/TAGME_SENHA"}
+    else:
+        tg = Tagme(os.environ["TAGME_EMAIL"].strip(), os.environ["TAGME_SENHA"],
+                   str(cfg.get("venue_id", "1f1a2df6-d738-6510-844a-461e7b222271")),
+                   arquivo_sessao=str(GUARDA / "sessao_tagme.json"))
+        try:
+            ret = TL.montar_retrato(tg, anterior, hoje)
+            print(f"Tagme ok: fila {len(ret['fila'])}, dias {sorted(ret['reservas'])}")
+        except Exception as e:
+            print(f"Tagme falhou: {e}")
+            ret = {"gerado": datetime.now(timezone.utc).isoformat(), "erro": str(e)[:300]}
+    b = TL.cifrar(ret)
+    saida.write_bytes(b)
+    copia.write_bytes(b)
+
+
+if __name__ == "__main__":
+    main()
