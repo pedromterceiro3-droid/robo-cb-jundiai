@@ -23,6 +23,17 @@ NAVEGADOR = {
 }
 
 
+def _cliente(cabecalhos: dict, seguir: bool = True):
+    """Cliente HTTP. Usa curl_cffi imitando o Chrome de verdade (o firewall da Tagme recusa
+    o "jeito" de conectar das bibliotecas comuns de Python com 403); se não tiver, usa httpx."""
+    try:
+        from curl_cffi import requests as cr
+        cab = {k: v for k, v in cabecalhos.items() if k.lower() != "user-agent"}  # o Chrome imitado manda o dele
+        return cr.Session(impersonate="chrome", headers=cab, allow_redirects=seguir, timeout=40)
+    except ImportError:
+        return httpx.Client(timeout=httpx.Timeout(40, connect=20), headers=cabecalhos, follow_redirects=seguir)
+
+
 def _procurar(obj, *chaves):
     """Procura a primeira chave (em qualquer nível) com valor texto."""
     if isinstance(obj, dict):
@@ -83,11 +94,10 @@ class Tagme:
         self.arquivo_sessao = arquivo_sessao
         self.token: str | None = None
         self.refresh: str | None = None
-        self.http = httpx.Client(timeout=httpx.Timeout(40, connect=20),
-                                 headers={**NAVEGADOR, "Accept": "application/json",
-                                          "Origin": "https://apps.tagme.com.br",
-                                          "Referer": "https://apps.tagme.com.br/",
-                                          "X-Venue-Id": venue_id, "X-Venue-Slug": venue_slug})
+        self.http = _cliente({**NAVEGADOR, "Accept": "application/json",
+                              "Origin": "https://apps.tagme.com.br",
+                              "Referer": "https://apps.tagme.com.br/",
+                              "X-Venue-Id": venue_id, "X-Venue-Slug": venue_slug})
         self._campos_logados = set()
         self.falhas, self.pausa_ate, self.ultimo_erro = 0, 0.0, ""
         try:
@@ -189,8 +199,7 @@ class Tagme:
 
     def _login_sso(self):
         """Mesmo caminho do navegador: tela do Portal de acesso -> código -> troca pelo acesso."""
-        sso = httpx.Client(timeout=httpx.Timeout(40, connect=20), headers=NAVEGADOR,
-                           follow_redirects=False)
+        sso = _cliente(NAVEGADOR, seguir=False)
         state = secrets.token_hex(16)
         r = sso.get(SSO_AUTH, params={"client_id": "tagme-reservation", "redirect_uri": REDIRECT,
                                       "response_type": "code", "scope": "openid profile email",
