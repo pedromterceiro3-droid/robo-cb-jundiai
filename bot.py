@@ -4574,9 +4574,13 @@ async def vigiar_fila(context: ContextTypes.DEFAULT_TYPE):
         estado["pessoas_dia"] += _pessoas(o)
         entraram.append((_pessoas(o), _primeiro_nome(o), _c(o, "position")))
     if entraram:  # todos os que entraram desde a última olhada: UMA mensagem só
-        await tg_enviar(context.bot, texto_novos_grupos(entraram, grupos, pessoas))
+        recorde = grupos > estado.get("pico", 0) and grupos >= int(tg_cfg().get("recorde_minimo", 5))
+        await tg_enviar(context.bot, texto_novos_grupos(entraram, grupos, pessoas, recorde,
+                                                        estado["grupos_dia"], estado["pessoas_dia"]))
     if grupos == 0 and estado.get("tinha_fila") and tg_cfg().get("avisar_fila_zerada", True):
-        await tg_enviar(context.bot, "✅ <b>Fila de espera zerada.</b>")
+        await tg_enviar(context.bot, "<b>Fila de espera zerada: todo mundo sentado</b> ✅\n"
+                                     f"Hoje a fila teve <b>{plural(estado['grupos_dia'], 'grupo')}</b> · "
+                                     f"<b>{plural(estado['pessoas_dia'], 'pessoa')}</b>")
     estado["tinha_fila"] = grupos > 0
     estado["pico"] = max(estado.get("pico", 0), grupos)
     estado["vistos"] = list(vistos)[-500:]
@@ -4585,14 +4589,26 @@ async def vigiar_fila(context: ContextTypes.DEFAULT_TYPE):
     gravar(ARQ_FILA, estado)
 
 
-def texto_novos_grupos(entraram, grupos, pessoas) -> str:
-    """Mensagem espaçada; emojis no fim da linha (no início a quebra de linha some no Telegram)."""
+_TITULOS_FILA = [
+    "Casa cheia: fila de espera crescendo 🎉",
+    "Fila de espera movimentada 🔥",
+    "Tem cliente esperando mesa 🎉",
+]
+
+
+def texto_novos_grupos(entraram, grupos, pessoas, recorde=False, grupos_dia=0, pessoas_dia=0) -> str:
+    """Alerta de novos grupos na fila (tom comemorativo, sem exagero).
+    Emojis no fim da linha (no início a quebra de linha some no Telegram)."""
+    import random
     n = len(entraram)
-    L = [f"<b>{'Novo grupo' if n == 1 else f'{n} novos grupos'} na fila de espera</b> 🕒", ""]
+    titulo = random.choice(_TITULOS_FILA) if grupos > 1 else "Novo cliente na fila de espera 🎉"
+    L = [f"<b>{titulo}</b>", ""]
     for qtd, nome, pos in entraram:
         L.append(f"• <b>{esc(nome) if nome else 'Sem nome'}</b> · {plural(qtd, 'pessoa')}"
                  + (f" · posição {pos}" if pos not in (None, "") else ""))
     L += ["", f"Na fila agora: <b>{plural(grupos, 'grupo')}</b> · <b>{plural(pessoas, 'pessoa')}</b> 👥"]
+    if recorde:
+        L.append(f"Maior fila do dia até agora 🏆")
     return "\n".join(L)
 
 
@@ -5642,7 +5658,7 @@ async def executar_teste(context, chave, chat_id):
         texto = rel_cfg().get("texto") or TEXTO_RELOGIO
         await enviar(bot, CFG.get("fech_grupo_chat_id"), texto.replace("{ano}", str(hoje().year)))
     elif chave == "fila":
-        await tg_enviar(bot, texto_novo_grupo(4, "Maria", 3, 3, 11))
+        await tg_enviar(bot, texto_novos_grupos([(4, "Maria", 3), (2, "João", 4)], 4, 13, True, 9, 27))
         aviso = "Grupo e nomes deste alerta são de exemplo."
     elif chave in ("res_amanha", "res_agora"):
         if not TG:
