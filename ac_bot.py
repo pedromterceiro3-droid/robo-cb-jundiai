@@ -396,6 +396,10 @@ async def cmd_ac_horario(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def botao_horario(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
+    partes = q.data.split("|")
+    if partes[1] in ("ad", "ok"):
+        await botao_aviso(update, context, partes[1], partes[2])
+        return
     if not pode_mandar(q.from_user.id):
         await q.answer("Só o gestor pode mudar os horários.", show_alert=True)
         return
@@ -485,34 +489,116 @@ async def vigiar(context: ContextTypes.DEFAULT_TYPE):
             await avisar(bot, "\n".join(L))
     est["erros"] = agora
 
-    # 3) horários automáticos
+    # 3) horários automáticos (desligar: aviso N min antes, com botão de adiar)
+    await horarios_tick(bot, ac, est)
+    B.gravar(_arq("ac_estado.json"), est)
+
+
+def _cfg_ac():
+    return B.CFG.get("ac_smart") or {}
+
+
+AVISO_MIN = lambda: int(_cfg_ac().get("aviso_desligar_min", 5))
+ADIAR_MIN = lambda: int(_cfg_ac().get("adiar_min", 30))
+
+
+def kb_aviso(k):
+    return Kb([[Bt(f"⏸️ Adiar {ADIAR_MIN()} min", callback_data=f"ach|ad|{k}"),
+                Bt("Pode desligar agora", callback_data=f"ach|ok|{k}")]])
+
+
+async def horarios_tick(bot, ac, est):
+    import hashlib
     hj = _agora()
-    feitos_h = {k: v for k, v in (est.get("horarios_feitos") or {}).items() if k.startswith(hj.date().isoformat())}
+    hoje = hj.date().isoformat()
+    ag = {k: v for k, v in (est.get("agenda") or {}).items() if v.get("dia") == hoje}
     for h in horarios():
-        hh, mm = map(int, h["hora"].split(":"))
-        alvo = hj.replace(hour=hh, minute=mm, second=0, microsecond=0)
-        chave = f"{hj.date().isoformat()}|{h['hora']}|{h.get('filtro', '')}|{int(bool(h.get('ligar')))}"
         if h.get("dias") and hj.weekday() not in h["dias"]:
             continue
-        if chave in feitos_h or not (alvo <= hj < alvo + timedelta(minutes=40)):
-            continue
-        feitos_h[chave] = True
         ligar = bool(h.get("ligar"))
-        lst = [u for u in ac["unidades"] if _bate(u["nome"], h.get("filtro", "")) and bool(u.get("ligado")) != ligar]
-        quem = h.get("filtro") or "todos"
-        if not lst:
-            await avisar(bot, f"⏰ {h['hora']}: nada a {'ligar' if ligar else 'desligar'} ({B.esc(quem)} já "
-                              f"{'ligados' if ligar else 'desligados'}).")
+        chave = f"{hoje}|{h['hora']}|{h.get('filtro', '')}|{int(ligar)}"
+        k = hashlib.md5(chave.encode()).hexdigest()[:10]
+        hh, mm = map(int, h["hora"].split(":"))
+        it = ag.setdefault(k, {"dia": hoje, "hora": h["hora"], "filtro": h.get("filtro", ""), "ligar": ligar,
+                               "prazo": hj.replace(hour=hh, minute=mm, second=0, microsecond=0).isoformat()})
+        if it.get("feito"):
             continue
-        texto = (f"⏰ <b>{'Ligamento' if ligar else 'Desligamento'} automático das {h['hora']}</b>: "
+        prazo = datetime.fromisoformat(it["prazo"])
+        if hj >= prazo + timedelta(minutes=40):  # robô ficou parado e passou muito do horário: não faz atrasado
+            it["feito"] = True
+            continue
+        quem = it["filtro"] or "todos"
+        lst = [u for u in ac["unidades"] if _bate(u["nome"], it["filtro"]) and bool(u.get("ligado")) != ligar]
+        # aviso antes de desligar
+        if not ligar and not it.get("avisado") and hj >= prazo - timedelta(minutes=AVISO_MIN()):
+            it["avisado"] = True
+            if not lst:
+                it["feito"] = True
+                continue
+            txt = (f"<b>Ar-condicionado vai desligar às {prazo:%H:%M}</b> ⏰\n"
+                   f"{len(lst)} aparelho(s) ligado(s) ({B.esc(quem)}): "
+                   + ", ".join(B.esc(u["nome"]) for u in lst[:15])
+                   + f"\n\nAinda precisa? Toque em <b>Adiar {ADIAR_MIN()} min</b>.")
+            m = await avisar(bot, txt, reply_markup=kb_aviso(k))
+            it["msg"] = m.message_id if m else None
+            continue
+        if hj < prazo:
+            continue
+        it["feito"] = True
+        if it.get("msg"):  # tira os botões do aviso
+            try:
+                chat, _ = destino()
+                await bot.edit_message_reply_markup(chat, it["msg"], reply_markup=None)
+            except Exception:
+                pass
+        if not lst:
+            if ligar:
+                await avisar(bot, f"{h['hora']}: nada a ligar ({B.esc(quem)} já ligados).")
+            continue
+        texto = (f"⏰ <b>{'Ligamento' if ligar else 'Desligamento'} automático das {prazo:%H:%M}</b>: "
                  f"{'ligando' if ligar else 'desligando'} {len(lst)} aparelho(s) ({B.esc(quem)}).\n"
                  + ", ".join(B.esc(u["nome"]) for u in lst[:15]))
         m = await avisar(bot, texto)
         chat, top = destino()
         await pedir(bot, ligar, lst, f"horario:{h['hora']}", chat, m.message_id if m else None, texto,
                     editar=False)
-    est["horarios_feitos"] = feitos_h
-    B.gravar(_arq("ac_estado.json"), est)
+    est["agenda"] = ag
+
+
+async def botao_aviso(update, context, acao, k):
+    """Botões do aviso "vai desligar": adiar (qualquer pessoa do grupo) ou desligar já (gestor)."""
+    q = update.callback_query
+    est = B.ler(_arq("ac_estado.json"), {})
+    it = (est.get("agenda") or {}).get(k)
+    if not it or it.get("feito"):
+        await q.answer("Esse desligamento já aconteceu.", show_alert=True)
+        try:
+            await q.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        return
+    quem = q.from_user.first_name or "alguém"
+    if acao == "ad":
+        novo = max(datetime.fromisoformat(it["prazo"]), _agora()) + timedelta(minutes=ADIAR_MIN())
+        it["prazo"] = novo.isoformat()
+        it["avisado"] = False  # avisa de novo 5 min antes do novo horário
+        it["msg"] = None
+        B.gravar(_arq("ac_estado.json"), est)
+        await q.answer(f"Adiado para {novo:%H:%M}")
+        await q.edit_message_text(
+            B.limpar_texto(f"<b>Desligamento do ar adiado para {novo:%H:%M}</b> ⏸️\n"
+                           f"Adiado por {B.esc(quem)}. Aviso de novo {AVISO_MIN()} min antes."),
+            parse_mode=ParseMode.HTML)
+    else:
+        if not pode_mandar(q.from_user.id):
+            await q.answer("Só o gestor pode antecipar o desligamento. Para manter ligado, use Adiar.",
+                           show_alert=True)
+            return
+        it["prazo"] = _agora().isoformat()
+        B.gravar(_arq("ac_estado.json"), est)
+        await q.answer("Desligando…")
+        await q.edit_message_reply_markup(reply_markup=None)
+        await vigiar(context)
 
 
 async def cmd_configurar_ac(update: Update, context: ContextTypes.DEFAULT_TYPE):
