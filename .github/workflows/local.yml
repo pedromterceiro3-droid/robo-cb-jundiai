@@ -6,7 +6,7 @@ name: Local (notebook da loja)
 
 on:
   schedule:
-    - cron: "0-59/10 * * * *"   # só religa o laço; quem atualiza a cada 2 min é o laço
+    - cron: "0-59/10 * * * *"   # só religa o laço; quem atualiza a cada ~1 min é o laço
   workflow_dispatch:
 
 concurrency:
@@ -32,7 +32,7 @@ jobs:
       - name: Instalar bibliotecas
         run: python -m pip install -q --disable-pip-version-check -r requirements.txt
 
-      - name: Ler a Tagme e entregar (repete a cada 2 min por ~50 min)
+      - name: Ler a Tagme e entregar (repete a cada ~1 min por ~50 min)
         env:
           ROBO_ENV: ${{ secrets.ROBO_ENV }}
           TAGME_EMAIL: ${{ secrets.TAGME_EMAIL }}   # opcional: se existir, vale mais que o do ROBO_ENV
@@ -53,6 +53,6 @@ jobs:
             else
               echo "$(date +%H:%M) falhou ao ler a Tagme"
             fi
-            sleep 120
+            sleep 45
           done
           [ "$ok" = 1 ]
