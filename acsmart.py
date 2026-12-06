@@ -109,8 +109,8 @@ class Central:
     def __init__(self):
         import os
         import uuid
-        self.usuario = os.getenv("ACSMART_USUARIO", "")
-        self.senha = os.getenv("ACSMART_SENHA", "")
+        self.usuario = os.getenv("ACSMART_USUARIO", "").strip()
+        self.senha = os.getenv("ACSMART_SENHA", "").strip("\r\n")  # segredo colado com "Enter" no fim
         self.c = httpx.Client(base_url=f"https://{ip()}", verify=False, timeout=20,
                               headers={"Content-Type": "application/json;charset=UTF-8",
                                        "Accept": "application/json, text/plain, */*"})
