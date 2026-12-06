@@ -160,6 +160,8 @@ def nome_destino(chat_id, thread=None) -> str:
         return "grupo de ocorrências"
     if c == str(CFG.get("fech_grupo_chat_id")):
         return "grupo de fechamento"
+    if c == str(CFG.get("fila_grupo_chat_id")) and t == int(CFG.get("fila_topico_id") or 0):
+        return "tópico da fila de espera"
     if c == str(CFG.get("tagme_grupo_chat_id")):
         return "tópico Bot da Tagme"
     if c == str(CFG.get("gestor_chat_id")):
@@ -4505,15 +4507,22 @@ def tg_destino():
     return CFG.get("tagme_grupo_chat_id"), CFG.get("tagme_topico_id") or None
 
 
-async def tg_enviar_foto(bot, png: bytes, legenda: str):
-    gid, top = tg_destino()
+def fila_destino():
+    """Tópico dos alertas de fila (/configurar_fila). Sem ele, vai para o tópico da Tagme."""
+    if CFG.get("fila_grupo_chat_id"):
+        return CFG["fila_grupo_chat_id"], CFG.get("fila_topico_id") or None
+    return tg_destino()
+
+
+async def tg_enviar_foto(bot, png: bytes, legenda: str, destino=None):
+    gid, top = destino or tg_destino()
     destino = gid or CFG.get("gestor_chat_id")
     return await bot.send_photo(destino, photo=io.BytesIO(png), caption=limpar_texto(legenda)[:1024],
                                 parse_mode=ParseMode.HTML, **({"message_thread_id": top} if gid and top else {}))
 
 
-async def tg_enviar(bot, texto, **kw):
-    gid, top = tg_destino()
+async def tg_enviar(bot, texto, destino=None, **kw):
+    gid, top = destino or tg_destino()
     if not gid:
         return await enviar(bot, CFG.get("gestor_chat_id"), texto, **kw)
     return await enviar(bot, gid, texto, message_thread_id=top, **kw)
@@ -4583,21 +4592,23 @@ async def vigiar_fila(context: ContextTypes.DEFAULT_TYPE):
         entraram.append((_pessoas(o), _primeiro_nome(o), _c(o, "position")))
     if entraram:  # todos os que entraram desde a última olhada: UMA mensagem só
         recorde = grupos > estado.get("pico", 0) and grupos >= int(tg_cfg().get("recorde_minimo", 5))
-        texto = texto_novos_grupos(entraram, grupos, pessoas, recorde, estado["grupos_dia"], estado["pessoas_dia"])
+        texto = texto_novos_grupos(entraram, grupos, pessoas, recorde, estado["grupos_dia"], estado["pessoas_dia"],
+                                   anterior=estado.get("grupos_alerta"))
+        estado["grupos_alerta"] = grupos
         enviado = False
         if tg_cfg().get("alerta_com_imagem", True):
             try:  # imagem no layout da Tagme, com o texto curto de legenda
                 import fila_imagem
                 png = await asyncio.to_thread(fila_imagem.desenhar, na_fila, _primeiro_nome,
                                               novos={_id(o) for o in novos})
-                await tg_enviar_foto(context.bot, png, texto)
+                await tg_enviar_foto(context.bot, png, texto, destino=fila_destino())
                 enviado = True
             except Exception:
                 log.exception("Imagem da fila falhou; mandando só o texto")
         if not enviado:
-            await tg_enviar(context.bot, texto)
+            await tg_enviar(context.bot, texto, destino=fila_destino())
     if grupos == 0 and estado.get("tinha_fila") and tg_cfg().get("avisar_fila_zerada", True):
-        await tg_enviar(context.bot, "<b>Fila de espera zerada: todo mundo sentado</b> ✅\n"
+        await tg_enviar(context.bot, destino=fila_destino(), texto="<b>Fila de espera zerada: todo mundo sentado</b> ✅\n"
                                      f"Hoje a fila teve <b>{plural(estado['grupos_dia'], 'grupo')}</b> · "
                                      f"<b>{plural(estado['pessoas_dia'], 'pessoa')}</b>")
     estado["tinha_fila"] = grupos > 0
@@ -4608,19 +4619,24 @@ async def vigiar_fila(context: ContextTypes.DEFAULT_TYPE):
     gravar(ARQ_FILA, estado)
 
 
-_TITULOS_FILA = [
+_TITULOS_FILA = [  # só quando a fila AUMENTOU desde o último alerta
     "Casa cheia: fila de espera crescendo 🎉",
-    "Fila de espera movimentada 🔥",
+    "Fila de espera crescendo 🔥",
+]
+_TITULOS_FILA_NEUTRO = [  # entrou gente, mas a fila andou (está igual ou menor)
+    "Novo cliente na fila de espera 🎉",
     "Tem cliente esperando mesa 🎉",
 ]
 
 
-def texto_novos_grupos(entraram, grupos, pessoas, recorde=False, grupos_dia=0, pessoas_dia=0) -> str:
+def texto_novos_grupos(entraram, grupos, pessoas, recorde=False, grupos_dia=0, pessoas_dia=0,
+                       anterior=None) -> str:
     """Alerta de novos grupos na fila (tom comemorativo, sem exagero).
     Emojis no fim da linha (no início a quebra de linha some no Telegram)."""
     import random
     n = len(entraram)
-    titulo = random.choice(_TITULOS_FILA) if grupos > 1 else "Novo cliente na fila de espera 🎉"
+    cresceu = grupos > 1 and (anterior is None or grupos > anterior)
+    titulo = random.choice(_TITULOS_FILA if cresceu else _TITULOS_FILA_NEUTRO)
     L = [f"<b>{titulo}</b>", ""]
     for qtd, nome, pos in entraram:
         L.append(f"• <b>{esc(nome) if nome else 'Sem nome'}</b> · {plural(qtd, 'pessoa')}"
@@ -5010,6 +5026,21 @@ async def cmd_configurar_cardapio(update: Update, context: ContextTypes.DEFAULT_
     salvar_ajuste(card_grupo_chat_id=update.effective_chat.id, card_topico_id=topico)
     await msg.reply_text("✅ Pronto! A conferência diária do cardápio da Tagme (o que saiu, entrou e mudou de preço) "
                          "vai chegar aqui, todo dia às " + card_horarios_txt() + ".")
+
+async def cmd_configurar_fila(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Mandado DENTRO do tópico escolhido: os alertas da fila de espera passam a sair ali."""
+    msg = update.message
+    if update.effective_chat.type == "private":
+        await msg.reply_text("Envie este comando DENTRO do tópico do grupo onde quer receber os alertas da fila.")
+        return
+    if CFG.get("gestor_chat_id") and update.effective_user.id != int(CFG["gestor_chat_id"]):
+        await msg.reply_text("Só o gestor pode configurar.")
+        return
+    topico = msg.message_thread_id if msg.is_topic_message else 0
+    salvar_ajuste(fila_grupo_chat_id=update.effective_chat.id, fila_topico_id=topico)
+    await msg.reply_text("✅ Pronto! Os alertas da fila de espera (novo grupo na fila, imagem da fila e fila zerada) "
+                         "vão chegar aqui. As reservas continuam no tópico da Tagme.")
+
 
 async def cmd_configurar_tagme(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
@@ -5548,6 +5579,7 @@ COMANDOS_TXT = (
     "• /configurar_keepbot – dentro do tópico Keepbot (lista e avisos)\n"
     "• /configurar_fechamento – dentro do grupo de fechamento\n"
     "• /configurar_tagme – dentro do tópico Bot da Tagme\n"
+    "• /configurar_fila – dentro do tópico que vai receber os alertas da fila de espera\n"
     "• /cadastrar Nome – colaborador se identifica (nome igual ao Leankeep)"
 )
 
@@ -5689,7 +5721,8 @@ async def executar_teste(context, chave, chat_id):
         texto = rel_cfg().get("texto") or TEXTO_RELOGIO
         await enviar(bot, CFG.get("fech_grupo_chat_id"), texto.replace("{ano}", str(hoje().year)))
     elif chave == "fila":
-        await tg_enviar(bot, texto_novos_grupos([(4, "Maria", 3), (2, "João", 4)], 4, 13, True, 9, 27))
+        await tg_enviar(bot, texto_novos_grupos([(4, "Maria", 3), (2, "João", 4)], 4, 13, True, 9, 27),
+                        destino=fila_destino())
         aviso = "Grupo e nomes deste alerta são de exemplo."
     elif chave in ("res_amanha", "res_agora"):
         if not TG:
@@ -6079,6 +6112,7 @@ def montar_app(token: str) -> Application:
     app.add_handler(CommandHandler("fila", cmd_fila))
     app.add_handler(CommandHandler("reservas", cmd_reservas))
     app.add_handler(CommandHandler("configurar_tagme", cmd_configurar_tagme))
+    app.add_handler(CommandHandler("configurar_fila", cmd_configurar_fila))
     app.add_handler(CallbackQueryHandler(botao_tagme, pattern=r"^tg\|"))
     app.add_handler(CommandHandler("configurar_fechamento", cmd_configurar_fechamento))
     app.add_handler(CommandHandler("testar_lembrete", cmd_testar_lembrete))
