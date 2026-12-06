@@ -85,7 +85,7 @@ def _ico(u):
 
 # ------------------------------------------------------------------ telas
 def kb_principal():
-    return Kb([[Bt("🔌 Ligar / desligar", callback_data="ac|m")],
+    return Kb([[Bt("🔌 Ligar / desligar um aparelho", callback_data="ac|m")],
                [Bt("🏷️ Por área", callback_data="ac|a"), Bt("⏰ Horários", callback_data="ac|h")],
                [Bt("🔄 Atualizar", callback_data="ac|r")]])
 
@@ -112,20 +112,39 @@ async def cmd_ac(update: Update, context: ContextTypes.DEFAULT_TYPE):
                           reply_markup=kb_principal())
 
 
-def kb_unidades(ac):
-    u = sorted(ac["unidades"], key=lambda x: (AI.ORDEM.index(AI.area(x["nome"])), x["nome"]))
+def _volta_cb(volta: str) -> str:
+    """'m' = lista geral; 'ar.2' = aparelhos da área 2."""
+    return "ac|ar|" + volta.split(".")[1] if volta.startswith("ar.") else "ac|m"
+
+
+def kb_unidades(ac, area_i: int | None = None):
+    u = ac["unidades"]
+    if area_i is not None:
+        u = [x for x in u if AI.area(x["nome"]) == AI.ORDEM[area_i]]
+    u = sorted(u, key=lambda x: (AI.ORDEM.index(AI.area(x["nome"])), x["nome"]))
+    volta = f"ar.{area_i}" if area_i is not None else "m"
     linhas, lin = [], []
     for x in u:
-        lin.append(Bt(f"{_ico(x)} {x['nome'][:22]}", callback_data=f"ac|u|{x['id']}"))
+        lin.append(Bt(f"{_ico(x)} {x['nome'][:22]}", callback_data=f"ac|u|{x['id']}|{volta}"))
         if len(lin) == 2:
             linhas.append(lin)
             lin = []
     if lin:
         linhas.append(lin)
-    n = sum(1 for x in u if x.get("ligado"))
-    if n:
-        linhas.append([Bt(f"⚪ Desligar TODOS os ligados ({n})", callback_data="ac|c|0|all")])
-    linhas.append([Bt("Fechar", callback_data="ac|x")])
+    on = sum(1 for x in u if x.get("ligado"))
+    if area_i is not None:
+        grupo = []
+        if len(u) - on:
+            grupo.append(Bt(f"🟢 Ligar todos ({len(u) - on})", callback_data=f"ac|c|1|a{area_i}|{volta}"))
+        if on:
+            grupo.append(Bt(f"⚪ Desligar todos ({on})", callback_data=f"ac|c|0|a{area_i}|{volta}"))
+        if grupo:
+            linhas.append(grupo)
+        linhas.append([Bt("⬅️ Áreas", callback_data="ac|a"), Bt("Fechar", callback_data="ac|x")])
+    else:
+        if on:
+            linhas.append([Bt(f"⚪ Desligar TODOS os ligados ({on})", callback_data="ac|c|0|all|m")])
+        linhas.append([Bt("Fechar", callback_data="ac|x")])
     return Kb(linhas)
 
 
@@ -136,8 +155,9 @@ def kb_areas(ac):
         if not lst:
             continue
         on = sum(1 for x in lst if x.get("ligado"))
-        linhas.append([Bt(f"🟢 Ligar {a} ({len(lst) - on})", callback_data=f"ac|c|1|a{i}"),
-                       Bt(f"⚪ Desligar {a} ({on})", callback_data=f"ac|c|0|a{i}")])
+        err = any(str(x.get("erro", "0")) not in ("0", "") for x in lst)
+        linhas.append([Bt(f"{'🔴' if err else '🟢' if on else '⚪'} {a} · {on}/{len(lst)} ligados",
+                          callback_data=f"ac|ar|{i}")])
     linhas.append([Bt("Fechar", callback_data="ac|x")])
     return Kb(linhas)
 
@@ -193,42 +213,56 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not pode_mandar(q.from_user.id):
         await q.answer("Só o gestor pode ligar/desligar o ar pelo robô.", show_alert=True)
         return
+    async def mostrar(texto, kb):
+        # a partir da imagem: manda um menu novo; dentro de um menu: troca o próprio menu
+        if q.message.photo:
+            await q.message.reply_text(B.limpar_texto(texto), parse_mode=ParseMode.HTML, reply_markup=kb)
+        else:
+            await q.edit_message_text(B.limpar_texto(texto), parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    LEG = "Toque no aparelho para ligar ou desligar só ele\nLegenda: 🟢 ligado · ⚪ desligado · 🔴 com erro"
     if acao == "m":
         await q.answer()
-        await q.message.reply_text("Toque no aparelho para ligar ou desligar\n🟢 ligado · ⚪ desligado · 🔴 com erro",
-                                   reply_markup=kb_unidades(ac))
+        await mostrar(LEG, kb_unidades(ac))
     elif acao == "a":
         await q.answer()
-        await q.message.reply_text("Ligar ou desligar uma área inteira (entre parênteses: quantos vão mudar)",
-                                   reply_markup=kb_areas(ac))
+        await mostrar("Escolha a área. Dentro dela você liga/desliga um aparelho só ou a área inteira.",
+                      kb_areas(ac))
+    elif acao == "ar":
+        i = int(partes[2])
+        await q.answer()
+        await mostrar(f"<b>{AI.ORDEM[i]}</b>\n{LEG}", kb_unidades(ac, i))
     elif acao == "u":
         x = next((x for x in ac["unidades"] if str(x["id"]) == partes[2]), None)
+        volta = partes[3] if len(partes) > 3 else "m"
         if not x:
             await q.answer("Aparelho não encontrado", show_alert=True)
             return
         await q.answer()
         ligar = not x.get("ligado")
-        await q.message.reply_text(
-            B.limpar_texto(f"<b>{B.esc(x['nome'])}</b> está <b>{'ligado' if x.get('ligado') else 'desligado'}</b>"
-                           f" (ambiente {AI._num(x.get('temp'))}).\n{'Ligar' if ligar else 'Desligar'} agora?"),
-            parse_mode=ParseMode.HTML,
-            reply_markup=Kb([[Bt(f"✅ Sim, {'ligar' if ligar else 'desligar'}",
-                                 callback_data=f"ac|s|{int(ligar)}|{x['id']}"),
-                              Bt("Cancelar", callback_data="ac|x")]]))
+        erro = str(x.get("erro", "0")) not in ("0", "")
+        await mostrar(
+            f"<b>{B.esc(x['nome'])}</b> está <b>{'ligado' if x.get('ligado') else 'desligado'}</b>"
+            f" (ambiente {AI._num(x.get('temp'))}, ajuste {AI._num(x.get('alvo'))})."
+            + (f"\nCom erro: {AI.erro_txt(x['erro'])}" if erro else "")
+            + f"\n\n{'Ligar' if ligar else 'Desligar'} só este aparelho?",
+            Kb([[Bt(f"✅ Sim, {'ligar' if ligar else 'desligar'}", callback_data=f"ac|s|{int(ligar)}|{x['id']}"),
+                 Bt("⬅️ Voltar", callback_data=_volta_cb(volta))]]))
     elif acao == "c":
         ligar, quem = partes[2] == "1", partes[3]
+        volta = partes[4] if len(partes) > 4 else "m"
         lst = alvos(ac, ligar, quem)
-        await q.answer()
         if not lst:
-            await q.message.reply_text(f"Nada a fazer: {nome_alvo(quem, ac)} já está "
-                                       f"{'ligado' if ligar else 'desligado'}.")
+            await q.answer(f"Nada a fazer: já está {'ligado' if ligar else 'desligado'}.", show_alert=True)
             return
+        await q.answer()
         nomes = ", ".join(x["nome"] for x in lst[:12]) + (" …" if len(lst) > 12 else "")
-        await q.message.reply_text(
-            f"{'Ligar' if ligar else 'Desligar'} {len(lst)} aparelho(s) de {nome_alvo(quem, ac)}?\n{nomes}",
-            reply_markup=Kb([[Bt(f"✅ Sim, {'ligar' if ligar else 'desligar'} {len(lst)}",
-                                 callback_data=f"ac|s|{partes[2]}|{quem}"),
-                              Bt("Cancelar", callback_data="ac|x")]]))
+        await mostrar(
+            f"{'Ligar' if ligar else 'Desligar'} <b>{len(lst)}</b> aparelho(s) de {B.esc(nome_alvo(quem, ac))}?"
+            f"\n{B.esc(nomes)}",
+            Kb([[Bt(f"✅ Sim, {'ligar' if ligar else 'desligar'} {len(lst)}",
+                    callback_data=f"ac|s|{partes[2]}|{quem}"),
+                 Bt("⬅️ Voltar", callback_data=_volta_cb(volta))]]))
     elif acao == "s":
         ligar, quem = partes[2] == "1", partes[3]
         lst = alvos(ac, ligar, quem)
