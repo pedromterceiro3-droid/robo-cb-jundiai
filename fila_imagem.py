@@ -75,7 +75,7 @@ def _chip(d: ImageDraw.ImageDraw, x, y, texto, borda, cor_txt, fundo=None, tam=1
 
 
 def desenhar(itens: list[dict], nome_de, titulo="Fila de espera", agora: datetime | None = None,
-             max_cartoes: int = 14, novos: set | None = None) -> bytes:
+             max_cartoes: int = 18, novos: set | None = None) -> bytes:
     """itens: entradas da fila (formato da Tagme). nome_de(o) -> primeiro nome do cliente."""
     agora = agora or datetime.now(timezone.utc)
     chamados = sorted([o for o in itens if str(o.get("status")).lower() == "notified"],
@@ -92,9 +92,15 @@ def desenhar(itens: list[dict], nome_de, titulo="Fila de espera", agora: datetim
     total = len(itens)
     sobra = total - sum(len(x[1]) for x in mostrar)
 
-    CARD = 192
-    altura = M + 70 + sum(60 + len(lst) * (CARD + 14) for _, lst, _, _ in mostrar) + (50 if sobra > 0 else 0) + M
-    img = Image.new("RGB", (L, max(altura, 200)), FUNDO)
+    CARD, G, CW = 192, 14, 660      # altura do cartão, espaço entre cartões, largura do cartão
+    n = sum(len(lst) for _, lst, _, _ in mostrar)
+    # colunas para a imagem ficar perto de "quadrada" e aparecer inteira no Telegram
+    cols = 1 if n <= 2 else 2 if n <= 6 else 3
+    largura = 2 * M + cols * CW + (cols - 1) * G
+    linhas = lambda k: -(-k // cols)
+    altura = M + 70 + sum(60 + linhas(len(lst)) * (CARD + G) for _, lst, _, _ in mostrar) \
+        + (50 if sobra > 0 else 0) + M
+    img = Image.new("RGB", (largura, max(altura, 200)), FUNDO)
     d = ImageDraw.Draw(img)
 
     # cabeçalho
@@ -116,8 +122,11 @@ def desenhar(itens: list[dict], nome_de, titulo="Fila de espera", agora: datetim
         num = str(n)
         d.text((M + w + 41 - d.textlength(num, font=fo) / 2, y + 7), num, font=fo, fill=(120, 80, 10))
         y += 54
-        for o in lst:
-            x0, x1 = M, L - M
+        y_sec = y
+        for i, o in enumerate(lst):
+            x0 = M + (i % cols) * (CW + G)
+            x1 = x0 + CW
+            y = y_sec + (i // cols) * (CARD + G)
             d.rounded_rectangle([x0, y, x1, y + CARD], radius=14,
                                 fill=AMARELO_FUNDO if cham else BRANCO, outline=LINHA, width=2)
             d.rounded_rectangle([x0, y, x0 + 8, y + CARD], radius=4, fill=AMARELO if cham else AZUL_BARRA)
@@ -143,6 +152,8 @@ def desenhar(itens: list[dict], nome_de, titulo="Fila de espera", agora: datetim
             d.rounded_rectangle([cx, ny, cx + wp, ny + 32], radius=16, fill=LARANJA)
             d.text((cx + 9, ny + 3), pos, font=fo, fill=BRANCO)
             nome_cli = nome_de(o) or "Sem nome"
+            while d.textlength(nome_cli, font=f("negrito", 27)) > x1 - cx - wp - 30 and len(nome_cli) > 3:
+                nome_cli = nome_cli[:-2] + "…"
             d.text((cx + wp + 12, ny), nome_cli, font=f("negrito", 27), fill=TEXTO)
             # etiquetas
             ty = ny + 42
@@ -187,8 +198,7 @@ def desenhar(itens: list[dict], nome_de, titulo="Fila de espera", agora: datetim
                 if i < len(partes) - 1:
                     d.line([xx - 8, sy + 2, xx - 8, sy + 22], fill=LINHA, width=2)
                     xx += 8
-            y += CARD + 14
-        y += 6
+        y = y_sec + linhas(len(lst)) * (CARD + G) + 6
     if sobra > 0:
         d.text((M, y + 6), f"+ {sobra} grupo(s) na fila (veja na Tagme)", font=f("negrito", 19), fill=CINZA)
 
