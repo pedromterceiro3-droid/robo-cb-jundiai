@@ -145,10 +145,22 @@ class Central:
                 pass
             self.logado = False
 
-    def pontos(self):
-        r = self.c.post("/api/wapi/pm/get_cpoint_all")
+    def _post(self, caminho, **kw):
+        """POST na API; se a central derrubou a sessão (302/401), entra de novo e tenta mais uma vez."""
+        r = self.c.post(caminho, **kw)
+        if r.status_code in (301, 302, 303, 401, 403):
+            self.logado = False
+            self.c.cookies.clear()
+            self.entrar()
+            r = self.c.post(caminho, **kw)
+            if r.status_code in (301, 302, 303, 401, 403):
+                raise RuntimeError("a central encerrou a sessão do robô logo após o login "
+                                   "(alguém entrou na central com o mesmo usuário?)")
         r.raise_for_status()
-        return r.json()
+        return r
+
+    def pontos(self):
+        return self._post("/api/wapi/pm/get_cpoint_all").json()
 
     def erros(self):
         r = self.c.get("/api/db/alarm/get_errors_of_device")
@@ -186,9 +198,7 @@ class Central:
         lista = [{"id": int(i), "by_who": self.user_id or 1, "point_value": str(valor)} for i in lp_ids if i is not None]
         if not lista:
             raise RuntimeError("nenhum aparelho para comandar")
-        r = self.c.post("/api/wapi/ps/set_values", json={"params": {"value_list": lista}})
-        r.raise_for_status()
-        return r.text
+        return self._post("/api/wapi/ps/set_values", json={"params": {"value_list": lista}}).text
 
     def ligar_desligar(self, lp_ids: list[int], ligar: bool):
         """Mesmo comando que a tela da central manda ao clicar em Ligar/Desligar."""
@@ -196,8 +206,7 @@ class Central:
         lista = [{"id": int(i), "by_who": self.user_id or 1, "point_value": valor} for i in lp_ids if i is not None]
         if not lista:
             raise RuntimeError("nenhum aparelho para comandar")
-        r = self.c.post("/api/wapi/ps/set_values", json={"params": {"value_list": lista}})
-        r.raise_for_status()
+        r = self._post("/api/wapi/ps/set_values", json={"params": {"value_list": lista}})
         try:
             return r.json()
         except Exception:

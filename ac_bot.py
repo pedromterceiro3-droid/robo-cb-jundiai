@@ -476,11 +476,17 @@ async def vigiar(context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         txt = str(e)
         # notebook parado já é avisado pela Tagme; aqui só o caso da central em si
-        if "central" in txt and est.get("falha") != txt:
-            est["falha"] = txt
-            await avisar(bot, f"<b>Não consegui ler a central do ar</b> ⚠️\n{B.esc(txt)}")
+        if "central" in txt:
+            # falha passageira (a central às vezes derruba a sessão) não vira alerta: só depois de ~15 min seguidos
+            est["falhas_seg"] = est.get("falhas_seg", 0) + 1
+            if est["falhas_seg"] >= 3 and not est.get("falha"):
+                import re
+                curto = re.sub(r"https?://\S+", "", txt).split("\n")[0][:200]
+                est["falha"] = curto
+                await avisar(bot, f"<b>Não consegui ler a central do ar</b> ⚠️\nHá uns 15 minutos: {B.esc(curto)}")
             B.gravar(_arq("ac_estado.json"), est)
         return
+    est["falhas_seg"] = 0
     if est.get("falha"):
         est["falha"] = None
         await avisar(bot, "A leitura da central do ar voltou a funcionar ✅")
