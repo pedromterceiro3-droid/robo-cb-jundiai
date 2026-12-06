@@ -14,10 +14,8 @@ permissions:
 
 jobs:
   rodada:
-    # Onde roda: na nuvem do GitHub (padrão) ou no notebook da loja.
-    # Para usar o notebook: Settings > Secrets and variables > Actions > Variables > ROBO_RUNNER = self-hosted
-    # Para voltar para a nuvem: apague a variável ROBO_RUNNER.
-    runs-on: ${{ vars.ROBO_RUNNER || 'ubuntu-latest' }}
+    # Robô principal: sempre na nuvem. O notebook da loja tem a automação separada "Local" (local.yml).
+    runs-on: ubuntu-latest
     timeout-minutes: 12
     defaults:
       run:
@@ -73,4 +71,4 @@ jobs:
 
       - name: Apagar senhas do disco
         if: always()
-        run: rm -f .env   
+        run: rm -f .env   # no notebook a pasta de trabalho fica guardada; o .env (senhas) não deve ficar
