@@ -12,6 +12,7 @@ import asyncio
 import contextvars
 import html
 import json
+import io
 import logging
 import os
 import re
@@ -4504,6 +4505,13 @@ def tg_destino():
     return CFG.get("tagme_grupo_chat_id"), CFG.get("tagme_topico_id") or None
 
 
+async def tg_enviar_foto(bot, png: bytes, legenda: str):
+    gid, top = tg_destino()
+    destino = gid or CFG.get("gestor_chat_id")
+    return await bot.send_photo(destino, photo=io.BytesIO(png), caption=limpar_texto(legenda)[:1024],
+                                parse_mode=ParseMode.HTML, **({"message_thread_id": top} if gid and top else {}))
+
+
 async def tg_enviar(bot, texto, **kw):
     gid, top = tg_destino()
     if not gid:
@@ -4575,8 +4583,19 @@ async def vigiar_fila(context: ContextTypes.DEFAULT_TYPE):
         entraram.append((_pessoas(o), _primeiro_nome(o), _c(o, "position")))
     if entraram:  # todos os que entraram desde a última olhada: UMA mensagem só
         recorde = grupos > estado.get("pico", 0) and grupos >= int(tg_cfg().get("recorde_minimo", 5))
-        await tg_enviar(context.bot, texto_novos_grupos(entraram, grupos, pessoas, recorde,
-                                                        estado["grupos_dia"], estado["pessoas_dia"]))
+        texto = texto_novos_grupos(entraram, grupos, pessoas, recorde, estado["grupos_dia"], estado["pessoas_dia"])
+        enviado = False
+        if tg_cfg().get("alerta_com_imagem", True):
+            try:  # imagem no layout da Tagme, com o texto curto de legenda
+                import fila_imagem
+                png = await asyncio.to_thread(fila_imagem.desenhar, na_fila, _primeiro_nome,
+                                              novos={_id(o) for o in novos})
+                await tg_enviar_foto(context.bot, png, texto)
+                enviado = True
+            except Exception:
+                log.exception("Imagem da fila falhou; mandando só o texto")
+        if not enviado:
+            await tg_enviar(context.bot, texto)
     if grupos == 0 and estado.get("tinha_fila") and tg_cfg().get("avisar_fila_zerada", True):
         await tg_enviar(context.bot, "<b>Fila de espera zerada: todo mundo sentado</b> ✅\n"
                                      f"Hoje a fila teve <b>{plural(estado['grupos_dia'], 'grupo')}</b> · "
