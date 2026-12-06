@@ -777,7 +777,7 @@ async def cmd_agenda(update: Update, context: ContextTypes.DEFAULT_TYPE):
                   f" | lista às {oc_cfg().get('lista_horario', '07:00')}"
                   f" | lista e avisos: {'tópico Keepbot' if saida_separada() else 'mesmo tópico (/configurar_keepbot)'}")
     linhas.append(f"Tagme: {'ligada' if TG else 'desligada (TAGME_EMAIL/TAGME_SENHA no .env)'}"
-                  f" | destino: {'tópico configurado' if CFG.get('tagme_grupo_chat_id') else 'NÃO CONFIGURADO (/configurar_tagme)'}"
+                  f" | destino: {'tópico configurado' if CFG.get('tagme_grupo_chat_id') else 'NÃO CONFIGURADO (/configurar_reservas)'}"
                   f" | reservas às {tg_cfg().get('resumo_reservas', '10:00')}")
     linhas.append(f"Lembrete dos relógios: "
                   f"{'grupo de fechamento configurado' if CFG.get('fech_grupo_chat_id') else 'NÃO CONFIGURADO (/configurar_fechamento)'}"
@@ -4593,8 +4593,7 @@ async def vigiar_fila(context: ContextTypes.DEFAULT_TYPE):
     if entraram:  # todos os que entraram desde a última olhada: UMA mensagem só
         recorde = grupos > estado.get("pico", 0) and grupos >= int(tg_cfg().get("recorde_minimo", 5))
         texto = texto_novos_grupos(entraram, grupos, pessoas, recorde, estado["grupos_dia"], estado["pessoas_dia"],
-                                   anterior=estado.get("grupos_alerta"))
-        estado["grupos_alerta"] = grupos
+                                   anterior=estado.get("grupos_ult"))
         enviado = False
         if tg_cfg().get("alerta_com_imagem", True):
             try:  # imagem no layout da Tagme, com o texto curto de legenda
@@ -4612,6 +4611,7 @@ async def vigiar_fila(context: ContextTypes.DEFAULT_TYPE):
                                      f"Hoje a fila teve <b>{plural(estado['grupos_dia'], 'grupo')}</b> · "
                                      f"<b>{plural(estado['pessoas_dia'], 'pessoa')}</b>")
     estado["tinha_fila"] = grupos > 0
+    estado["grupos_ult"] = grupos  # tamanho da fila nesta olhada (para dizer se cresceu na próxima)
     estado["pico"] = max(estado.get("pico", 0), grupos)
     estado["vistos"] = list(vistos)[-500:]
     estado["resumo_dia"] = {"dia": d, "grupos": estado["grupos_dia"], "pessoas": estado["pessoas_dia"],
@@ -4635,7 +4635,7 @@ def texto_novos_grupos(entraram, grupos, pessoas, recorde=False, grupos_dia=0, p
     Emojis no fim da linha (no início a quebra de linha some no Telegram)."""
     import random
     n = len(entraram)
-    cresceu = grupos > 1 and (anterior is None or grupos > anterior)
+    cresceu = grupos > 1 and anterior is not None and grupos > anterior
     titulo = random.choice(_TITULOS_FILA if cresceu else _TITULOS_FILA_NEUTRO)
     L = [f"<b>{titulo}</b>", ""]
     for qtd, nome, pos in entraram:
@@ -5045,14 +5045,19 @@ async def cmd_configurar_fila(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def cmd_configurar_tagme(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if update.effective_chat.type == "private":
-        await msg.reply_text("Envie este comando DENTRO do tópico \"Bot da Tagme\" do grupo.")
+        await msg.reply_text("Envie este comando DENTRO do tópico de reservas do grupo.")
         return
     if CFG.get("gestor_chat_id") and update.effective_user.id != int(CFG["gestor_chat_id"]):
         await msg.reply_text("Só o gestor pode configurar.")
         return
     topico = msg.message_thread_id if msg.is_topic_message else 0
     salvar_ajuste(tagme_grupo_chat_id=update.effective_chat.id, tagme_topico_id=topico)
-    await msg.reply_text("✅ Pronto! Alertas de fila de espera e o resumo de reservas da Tagme virão para cá.")
+    if CFG.get("fila_grupo_chat_id"):
+        await msg.reply_text("✅ Pronto! As reservas da Tagme (amanhã, hoje e avisos de erro da Tagme) virão para cá. "
+                             "A fila de espera continua no tópico dela (/configurar_fila).")
+    else:
+        await msg.reply_text("✅ Pronto! As reservas da Tagme virão para cá. A fila de espera também, até você mandar "
+                             "/configurar_fila dentro do tópico da fila.")
 
 
 # =====================================================================
@@ -5578,7 +5583,7 @@ COMANDOS_TXT = (
     "• /configurar_ocorrencias – dentro do tópico onde a equipe posta as fotos\n"
     "• /configurar_keepbot – dentro do tópico Keepbot (lista e avisos)\n"
     "• /configurar_fechamento – dentro do grupo de fechamento\n"
-    "• /configurar_tagme – dentro do tópico Bot da Tagme\n"
+    "• /configurar_reservas – dentro do tópico que vai receber as reservas da Tagme\n"
     "• /configurar_fila – dentro do tópico que vai receber os alertas da fila de espera\n"
     "• /cadastrar Nome – colaborador se identifica (nome igual ao Leankeep)"
 )
@@ -6111,7 +6116,7 @@ def montar_app(token: str) -> Application:
     app.add_handler(CallbackQueryHandler(botao_reenviar, pattern=r"^re\|"))
     app.add_handler(CommandHandler("fila", cmd_fila))
     app.add_handler(CommandHandler("reservas", cmd_reservas))
-    app.add_handler(CommandHandler("configurar_tagme", cmd_configurar_tagme))
+    app.add_handler(CommandHandler(["configurar_reservas", "configurar_tagme"], cmd_configurar_tagme))
     app.add_handler(CommandHandler("configurar_fila", cmd_configurar_fila))
     app.add_handler(CallbackQueryHandler(botao_tagme, pattern=r"^tg\|"))
     app.add_handler(CommandHandler("configurar_fechamento", cmd_configurar_fechamento))
