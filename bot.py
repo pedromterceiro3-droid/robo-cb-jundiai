@@ -4949,6 +4949,18 @@ async def cmd_fila(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("A Tagme ainda não está configurada (TAGME_EMAIL/TAGME_SENHA no .env).")
         return
     chat, top = _onde(update)
+    try:  # fila atual em imagem, no layout da Tagme
+        na_fila = await asyncio.to_thread(TG.fila)
+        if na_fila:
+            import fila_imagem
+            png = await asyncio.to_thread(fila_imagem.desenhar, na_fila, _primeiro_nome)
+            p = sum(int(o.get("partySize") or 0) for o in na_fila)
+            await context.bot.send_photo(chat, photo=io.BytesIO(png),
+                                         caption=f"Fila de espera agora: {len(na_fila)} grupo(s) · {p} pessoa(s) 👥",
+                                         **({"message_thread_id": top} if top else {}))
+            return
+    except Exception:
+        log.exception("Imagem da fila (/fila) falhou")
     await resumo_tagme(context, chat_destino=chat, thread=top, modo="agora")
 
 
