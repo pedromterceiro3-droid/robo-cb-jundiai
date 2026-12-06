@@ -11,7 +11,7 @@ on:
 
 concurrency:
   group: local
-  cancel-in-progress: true      # nunca acumula fila: fica só a rodada mais nova
+  cancel-in-progress: false     # não interrompe a rodada que já está rodando (a fila guarda só 1 esperando)
 
 permissions:
   contents: write
