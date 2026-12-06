@@ -35,6 +35,8 @@ jobs:
       - name: Ler a Tagme
         env:
           ROBO_ENV: ${{ secrets.ROBO_ENV }}
+          TAGME_EMAIL: ${{ secrets.TAGME_EMAIL }}   # opcional: se existir, vale mais que o do ROBO_ENV
+          TAGME_SENHA: ${{ secrets.TAGME_SENHA }}
         run: python rodada_local.py "$RUNNER_TEMP/local.enc"
 
       - name: Entregar para o robô da nuvem

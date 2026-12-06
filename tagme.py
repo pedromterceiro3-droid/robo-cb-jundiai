@@ -181,8 +181,20 @@ class Tagme:
         log.info("Tagme: envio do login -> %s", r.status_code)
         destino = r.headers.get("location", "")
         if r.status_code not in (301, 302, 303) or "code=" not in destino:
+            try:  # guarda a tela que voltou (sem senha) para diagnóstico, só no computador onde rodou
+                import os as _os
+                from pathlib import Path as _P
+                pasta = _os.getenv("ROBO_DIAG") or (str(_P(self.arquivo_sessao).parent) if self.arquivo_sessao else "")
+                if pasta:
+                    _P(pasta).mkdir(parents=True, exist_ok=True)
+                    (_P(pasta) / "tagme_login_resposta.html").write_text(
+                        f"<!-- HTTP {r.status_code} location={destino[:200]} -->\n" + r.text, encoding="utf-8")
+            except Exception:
+                pass
+            titulo = re.search(r"<title>([^<]{1,80})", r.text or "")
             erro = re.search(r'(?:kc-feedback-text|alert-error|input-error)[^>]*>\s*([^<]{3,120})', r.text)
             raise RuntimeError("o Portal de acesso não aceitou o login"
+                               + (f" [HTTP {r.status_code}, tela: {titulo.group(1).strip() if titulo else '?'}]")
                                + (f": {erro.group(1).strip()}" if erro else
                                   " (confira e-mail e senha no .env; se a conta usa código no celular, "
                                   "o robô não consegue entrar)."))

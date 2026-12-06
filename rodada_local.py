@@ -14,6 +14,7 @@ from pathlib import Path
 PASTA = Path(__file__).resolve().parent
 GUARDA = Path(os.path.expanduser("~")) / "robo_local"   # fica no notebook entre uma rodada e outra
 GUARDA.mkdir(exist_ok=True)
+os.environ.setdefault("ROBO_DIAG", str(Path(os.path.expanduser("~")) / "Downloads" / "robo_diagnostico"))
 
 
 def carregar_env():
@@ -24,7 +25,8 @@ def carregar_env():
             continue
         k, v = linha.split("=", 1)
         v = v.strip().strip('"').strip("'")
-        os.environ.setdefault(k.strip(), v)
+        if not os.environ.get(k.strip()):  # segredo separado no GitHub (se houver) tem prioridade
+            os.environ[k.strip()] = v
 
 
 def main():
