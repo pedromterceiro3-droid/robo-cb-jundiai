@@ -1,0 +1,449 @@
+"""Ar-condicionado no Telegram (roda na NUVEM; quem fala com a central é o notebook — ver ac_local.py).
+
+/ac            imagem com os aparelhos + botões (ligar/desligar, desligamento automático, atualizar)
+/ac_horario    23:30 [nomes]        desliga todos (ou só os que têm esses nomes) todo dia nesse horário
+               10:00 ligar JERI     também dá para agendar ligar
+/ac_horarios   lista e apaga horários
+/configurar_ac dentro do tópico que vai receber os avisos do ar (erros, horários)
+"""
+from __future__ import annotations
+
+import asyncio
+import io
+import time
+from datetime import datetime, timedelta, timezone
+
+from telegram import InlineKeyboardButton as Bt, InlineKeyboardMarkup as Kb, InputMediaPhoto, Update
+from telegram.constants import ParseMode
+from telegram.ext import CallbackQueryHandler, CommandHandler, ContextTypes
+
+import ac_imagem as AI
+
+B = None
+_CACHE = None
+VALIDADE_MIN = 20
+
+
+def setup(modulo_bot):
+    global B
+    B = modulo_bot
+
+
+def _arq(nome):
+    return B.DADOS / nome
+
+
+def _agora():
+    return datetime.now(B.FUSO)
+
+
+# ------------------------------------------------------------------ dados
+def retrato() -> dict:
+    """Parte "ac" do retrato do notebook. Levanta erro com texto amigável se não der."""
+    global _CACHE
+    from tagme_local import TagmeCache
+    if _CACHE is None:
+        _CACHE = TagmeCache()
+    d = _CACHE.baixar(max_idade_seg=25)
+    ac = d.get("ac")
+    if not ac:
+        raise RuntimeError("o notebook da loja ainda não mandou dados do ar (falta subir a versão nova)")
+    ger = datetime.fromisoformat(ac["gerado"])
+    if (datetime.now(timezone.utc) - ger).total_seconds() / 60 > VALIDADE_MIN:
+        raise RuntimeError(f"dados do ar parados desde {ger.astimezone(B.FUSO):%d/%m %H:%M}: "
+                           "o notebook da loja parece desligado ou sem a janela do robô aberta")
+    if ac.get("erro") and not ac.get("unidades"):
+        raise RuntimeError(ac["erro"])
+    return ac
+
+
+def pode_mandar(uid) -> bool:
+    ok = {str(B.CFG.get("gestor_chat_id"))}
+    ok |= {str(x) for x in ((B.CFG.get("ac_smart") or {}).get("autorizados") or [])}
+    return str(uid) in ok
+
+
+def destino():
+    if B.CFG.get("ac_grupo_chat_id"):
+        return B.CFG["ac_grupo_chat_id"], (B.CFG.get("ac_topico_id") or None)
+    return B.CFG.get("gestor_chat_id"), None
+
+
+async def avisar(bot, texto, **kw):
+    chat, top = destino()
+    if not chat:
+        return None
+    return await bot.send_message(chat, B.limpar_texto(texto), parse_mode=ParseMode.HTML,
+                                  **({"message_thread_id": top} if top else {}), **kw)
+
+
+def _ico(u):
+    if str(u.get("erro", "0")) not in ("0", ""):
+        return "🔴"
+    return "🟢" if u.get("ligado") else "⚪"
+
+
+# ------------------------------------------------------------------ telas
+def kb_principal():
+    return Kb([[Bt("🔌 Ligar / desligar", callback_data="ac|m")],
+               [Bt("🏷️ Por área", callback_data="ac|a"), Bt("⏰ Horários", callback_data="ac|h")],
+               [Bt("🔄 Atualizar", callback_data="ac|r")]])
+
+
+def legenda(ac) -> str:
+    u = ac["unidades"]
+    lig = [x for x in u if x.get("ligado")]
+    err = [x for x in u if str(x.get("erro", "0")) not in ("0", "")]
+    L = [f"<b>Ar-condicionado</b>: {len(lig)} ligado(s) de {len(u)}"]
+    for x in err:
+        L.append(f"Erro em <b>{B.esc(x['nome'])}</b>: {AI.erro_txt(x['erro'])} 🚨")
+    return "\n".join(L)
+
+
+async def cmd_ac(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    try:
+        ac = await asyncio.to_thread(retrato)
+        png = await asyncio.to_thread(AI.desenhar, ac["unidades"], ac.get("gerado"))
+    except Exception as e:
+        await msg.reply_text(f"Não consegui ver o ar-condicionado agora: {e}")
+        return
+    await msg.reply_photo(io.BytesIO(png), caption=legenda(ac), parse_mode=ParseMode.HTML,
+                          reply_markup=kb_principal())
+
+
+def kb_unidades(ac):
+    u = sorted(ac["unidades"], key=lambda x: (AI.ORDEM.index(AI.area(x["nome"])), x["nome"]))
+    linhas, lin = [], []
+    for x in u:
+        lin.append(Bt(f"{_ico(x)} {x['nome'][:22]}", callback_data=f"ac|u|{x['id']}"))
+        if len(lin) == 2:
+            linhas.append(lin)
+            lin = []
+    if lin:
+        linhas.append(lin)
+    n = sum(1 for x in u if x.get("ligado"))
+    if n:
+        linhas.append([Bt(f"⚪ Desligar TODOS os ligados ({n})", callback_data="ac|c|0|all")])
+    linhas.append([Bt("Fechar", callback_data="ac|x")])
+    return Kb(linhas)
+
+
+def kb_areas(ac):
+    linhas = []
+    for i, a in enumerate(AI.ORDEM):
+        lst = [x for x in ac["unidades"] if AI.area(x["nome"]) == a]
+        if not lst:
+            continue
+        on = sum(1 for x in lst if x.get("ligado"))
+        linhas.append([Bt(f"🟢 Ligar {a} ({len(lst) - on})", callback_data=f"ac|c|1|a{i}"),
+                       Bt(f"⚪ Desligar {a} ({on})", callback_data=f"ac|c|0|a{i}")])
+    linhas.append([Bt("Fechar", callback_data="ac|x")])
+    return Kb(linhas)
+
+
+def alvos(ac, ligar: bool, quem: str) -> list[dict]:
+    """Só os que precisam mudar."""
+    u = ac["unidades"]
+    if quem == "all":
+        sel = u
+    elif quem.startswith("a"):
+        a = AI.ORDEM[int(quem[1:])]
+        sel = [x for x in u if AI.area(x["nome"]) == a]
+    else:
+        sel = [x for x in u if str(x["id"]) == quem]
+    return [x for x in sel if bool(x.get("ligado")) != ligar]
+
+
+def nome_alvo(quem: str, ac) -> str:
+    if quem == "all":
+        return "todos os aparelhos"
+    if quem.startswith("a"):
+        return AI.ORDEM[int(quem[1:])]
+    x = next((x for x in ac["unidades"] if str(x["id"]) == quem), None)
+    return x["nome"] if x else "aparelho"
+
+
+async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    partes = q.data.split("|")
+    acao = partes[1]
+    if acao == "x":
+        await q.answer()
+        await q.message.delete()
+        return
+    try:
+        ac = await asyncio.to_thread(retrato)
+    except Exception as e:
+        await q.answer(f"Sem dados do ar: {str(e)[:150]}", show_alert=True)
+        return
+    if acao == "r":
+        png = await asyncio.to_thread(AI.desenhar, ac["unidades"], ac.get("gerado"))
+        try:
+            await q.edit_message_media(InputMediaPhoto(io.BytesIO(png), caption=legenda(ac),
+                                                       parse_mode=ParseMode.HTML), reply_markup=kb_principal())
+            await q.answer("Atualizado")
+        except Exception:
+            await q.answer("Já está atualizado")
+        return
+    if acao == "h":
+        await q.answer()
+        await q.message.reply_text(**tela_horarios())
+        return
+    if not pode_mandar(q.from_user.id):
+        await q.answer("Só o gestor pode ligar/desligar o ar pelo robô.", show_alert=True)
+        return
+    if acao == "m":
+        await q.answer()
+        await q.message.reply_text("Toque no aparelho para ligar ou desligar\n🟢 ligado · ⚪ desligado · 🔴 com erro",
+                                   reply_markup=kb_unidades(ac))
+    elif acao == "a":
+        await q.answer()
+        await q.message.reply_text("Ligar ou desligar uma área inteira (entre parênteses: quantos vão mudar)",
+                                   reply_markup=kb_areas(ac))
+    elif acao == "u":
+        x = next((x for x in ac["unidades"] if str(x["id"]) == partes[2]), None)
+        if not x:
+            await q.answer("Aparelho não encontrado", show_alert=True)
+            return
+        await q.answer()
+        ligar = not x.get("ligado")
+        await q.message.reply_text(
+            B.limpar_texto(f"<b>{B.esc(x['nome'])}</b> está <b>{'ligado' if x.get('ligado') else 'desligado'}</b>"
+                           f" (ambiente {AI._num(x.get('temp'))}).\n{'Ligar' if ligar else 'Desligar'} agora?"),
+            parse_mode=ParseMode.HTML,
+            reply_markup=Kb([[Bt(f"✅ Sim, {'ligar' if ligar else 'desligar'}",
+                                 callback_data=f"ac|s|{int(ligar)}|{x['id']}"),
+                              Bt("Cancelar", callback_data="ac|x")]]))
+    elif acao == "c":
+        ligar, quem = partes[2] == "1", partes[3]
+        lst = alvos(ac, ligar, quem)
+        await q.answer()
+        if not lst:
+            await q.message.reply_text(f"Nada a fazer: {nome_alvo(quem, ac)} já está "
+                                       f"{'ligado' if ligar else 'desligado'}.")
+            return
+        nomes = ", ".join(x["nome"] for x in lst[:12]) + (" …" if len(lst) > 12 else "")
+        await q.message.reply_text(
+            f"{'Ligar' if ligar else 'Desligar'} {len(lst)} aparelho(s) de {nome_alvo(quem, ac)}?\n{nomes}",
+            reply_markup=Kb([[Bt(f"✅ Sim, {'ligar' if ligar else 'desligar'} {len(lst)}",
+                                 callback_data=f"ac|s|{partes[2]}|{quem}"),
+                              Bt("Cancelar", callback_data="ac|x")]]))
+    elif acao == "s":
+        ligar, quem = partes[2] == "1", partes[3]
+        lst = alvos(ac, ligar, quem)
+        if not lst:
+            await q.answer("Já está assim, nada a fazer.", show_alert=True)
+            return
+        await q.answer("Enviando…")
+        txt = (f"⏳ Pedido para <b>{'ligar' if ligar else 'desligar'}</b> {B.esc(nome_alvo(quem, ac))}"
+               f" ({len(lst)} aparelho(s)) enviado ao notebook da loja. A central responde em até 2 minutos.")
+        await pedir(context.bot, ligar, lst, f"telegram:{q.from_user.id}", q.message.chat.id,
+                    q.message.message_id, txt, editar=True)
+
+
+async def pedir(bot, ligar, lst, origem, chat, msg_id, texto, editar):
+    import ac_local
+    try:
+        p = await asyncio.to_thread(ac_local.novo_pedido, ligar, lst, origem)
+    except Exception as e:
+        t = f"Não consegui mandar o pedido: {e}"
+        if editar:
+            await bot.edit_message_text(t, chat, msg_id)
+        else:
+            await bot.send_message(chat, t)
+        return
+    if editar:
+        await bot.edit_message_text(B.limpar_texto(texto), chat, msg_id, parse_mode=ParseMode.HTML)
+    pend = B.ler(_arq("ac_pendentes.json"), {})
+    pend[p["id"]] = {"chat": chat, "msg": msg_id, "texto": texto, "ts": time.time(), "ligar": ligar,
+                     "nomes": [x["nome"] for x in lst]}
+    B.gravar(_arq("ac_pendentes.json"), pend)
+
+
+# ------------------------------------------------------------------ horários
+def horarios() -> list[dict]:
+    return B.ler(_arq("ac_horarios.json"), [])
+
+
+def tela_horarios() -> dict:
+    hs = horarios()
+    L = ["<b>Ar-condicionado: horários automáticos</b>", ""]
+    kb = []
+    if not hs:
+        L.append("Nenhum horário cadastrado.")
+    for i, h in enumerate(hs):
+        quem = h.get("filtro") or "todos"
+        L.append(f"• {h['hora']}: {'ligar' if h.get('ligar') else 'desligar'} {B.esc(quem)}")
+        kb.append([Bt(f"🗑️ Apagar {h['hora']} {quem[:20]}", callback_data=f"ach|d|{i}")])
+    L += ["", "Para cadastrar:", "/ac_horario 23:30 (desliga todos)",
+          "/ac_horario 23:30 JERI CANOA (só esses nomes)", "/ac_horario 10:00 ligar RECEPÇÃO"]
+    return {"text": "\n".join(L), "parse_mode": ParseMode.HTML, "reply_markup": Kb(kb) if kb else None}
+
+
+async def cmd_ac_horario(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if not context.args:
+        await msg.reply_text(**tela_horarios())
+        return
+    if not pode_mandar(update.effective_user.id):
+        await msg.reply_text("Só o gestor pode cadastrar horários do ar.")
+        return
+    import re
+    m = re.fullmatch(r"(\d{1,2})[:h](\d{2})", context.args[0].lower())
+    if not m or int(m[1]) > 23 or int(m[2]) > 59:
+        await msg.reply_text("Use assim: /ac_horario 23:30  ou  /ac_horario 23:30 JERI CANOA")
+        return
+    resto = [a for a in context.args[1:]]
+    ligar = bool(resto) and B.normalizar(resto[0]).lower() == "ligar"
+    if resto and B.normalizar(resto[0]).lower() in ("ligar", "desligar"):
+        resto = resto[1:]
+    h = {"hora": f"{int(m[1]):02d}:{m[2]}", "filtro": " ".join(resto).strip(), "ligar": ligar}
+    hs = horarios()
+    hs.append(h)
+    hs.sort(key=lambda x: x["hora"])
+    B.gravar(_arq("ac_horarios.json"), hs)
+    await msg.reply_text(f"✅ Todo dia às {h['hora']} o robô vai {'ligar' if ligar else 'desligar'} "
+                         f"{h['filtro'] or 'todos os aparelhos'}.\nO aviso sai no tópico do ar.")
+
+
+async def botao_horario(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not pode_mandar(q.from_user.id):
+        await q.answer("Só o gestor pode mudar os horários.", show_alert=True)
+        return
+    i = int(q.data.split("|")[2])
+    hs = horarios()
+    if 0 <= i < len(hs):
+        hs.pop(i)
+        B.gravar(_arq("ac_horarios.json"), hs)
+    await q.answer("Apagado")
+    t = tela_horarios()
+    await q.edit_message_text(t["text"], parse_mode=ParseMode.HTML, reply_markup=t["reply_markup"])
+
+
+def _bate(nome: str, filtro: str) -> bool:
+    if not filtro:
+        return True
+    n = B.normalizar(nome)
+    return any(B.normalizar(p) in n for p in filtro.replace(",", " ").split())
+
+
+# ------------------------------------------------------------------ vigia (a cada 30 s)
+async def vigiar(context: ContextTypes.DEFAULT_TYPE):
+    bot = context.bot
+    est = B.ler(_arq("ac_estado.json"), {})
+    try:
+        ac = await asyncio.to_thread(retrato)
+    except Exception as e:
+        txt = str(e)
+        # notebook parado já é avisado pela Tagme; aqui só o caso da central em si
+        if "central" in txt and est.get("falha") != txt:
+            est["falha"] = txt
+            await avisar(bot, f"<b>Não consegui ler a central do ar</b> ⚠️\n{B.esc(txt)}")
+            B.gravar(_arq("ac_estado.json"), est)
+        return
+    if est.get("falha"):
+        est["falha"] = None
+        await avisar(bot, "A leitura da central do ar voltou a funcionar ✅")
+
+    # 1) respostas dos pedidos
+    pend = B.ler(_arq("ac_pendentes.json"), {})
+    feitos = ac.get("feitos") or {}
+    mudou = False
+    for pid, p in list(pend.items()):
+        f = feitos.get(pid)
+        if not f and time.time() - p["ts"] < 15 * 60:
+            continue
+        if f:
+            ok = f.get("ok") and f.get("msg", "").startswith("confirmado")
+            res = f"Resultado: {f.get('msg', '')} " + ("✅" if ok else "⚠️")
+        else:
+            res = "O notebook da loja não respondeu em 15 minutos. O pedido não foi feito ⚠️"
+        txt = f"{p['texto'].replace('⏳ ', '')}\n\n{B.esc(res)}\nVer como ficou: /ac"
+        try:
+            if p.get("msg"):
+                await bot.edit_message_text(B.limpar_texto(txt), p["chat"], p["msg"], parse_mode=ParseMode.HTML)
+            else:
+                await bot.send_message(p["chat"], B.limpar_texto(txt), parse_mode=ParseMode.HTML,
+                                       **({"message_thread_id": p["top"]} if p.get("top") else {}))
+        except Exception:
+            B.log.exception("AC: não consegui responder o pedido")
+        pend.pop(pid)
+        mudou = True
+    if mudou:
+        B.gravar(_arq("ac_pendentes.json"), pend)
+
+    # 2) erros novos / resolvidos
+    antes = est.get("erros")
+    agora = {str(u["id"]): str(u.get("erro", "0")) for u in ac["unidades"]}
+    nomes = {str(u["id"]): u["nome"] for u in ac["unidades"]}
+    if antes is not None:
+        novos = [k for k, v in agora.items() if v not in ("0", "") and antes.get(k) != v]
+        sanados = [k for k, v in antes.items() if v not in ("0", "") and agora.get(k, "0") in ("0", "")]
+        if novos:
+            L = ["<b>Ar-condicionado com erro</b> 🚨", ""]
+            L += [f"• <b>{B.esc(nomes.get(k, k))}</b>: {AI.erro_txt(agora[k])}" for k in novos]
+            await avisar(bot, "\n".join(L))
+        if sanados:
+            L = ["<b>Ar-condicionado voltou ao normal</b> ✅", ""]
+            L += [f"• {B.esc(nomes.get(k, k))}" for k in sanados]
+            await avisar(bot, "\n".join(L))
+    else:
+        com = [k for k, v in agora.items() if v not in ("0", "")]
+        if com:  # primeira vez: mostra o que já está com erro
+            L = ["<b>Ar-condicionado: aparelhos com erro agora</b> 🚨", ""]
+            L += [f"• <b>{B.esc(nomes.get(k, k))}</b>: {AI.erro_txt(agora[k])}" for k in com]
+            await avisar(bot, "\n".join(L))
+    est["erros"] = agora
+
+    # 3) horários automáticos
+    hj = _agora()
+    feitos_h = {k: v for k, v in (est.get("horarios_feitos") or {}).items() if k.startswith(hj.date().isoformat())}
+    for h in horarios():
+        hh, mm = map(int, h["hora"].split(":"))
+        alvo = hj.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        chave = f"{hj.date().isoformat()}|{h['hora']}|{h.get('filtro', '')}|{int(bool(h.get('ligar')))}"
+        if chave in feitos_h or not (alvo <= hj < alvo + timedelta(minutes=10)):
+            continue
+        feitos_h[chave] = True
+        ligar = bool(h.get("ligar"))
+        lst = [u for u in ac["unidades"] if _bate(u["nome"], h.get("filtro", "")) and bool(u.get("ligado")) != ligar]
+        quem = h.get("filtro") or "todos"
+        if not lst:
+            await avisar(bot, f"⏰ {h['hora']}: nada a {'ligar' if ligar else 'desligar'} ({B.esc(quem)} já "
+                              f"{'ligados' if ligar else 'desligados'}).")
+            continue
+        texto = (f"⏰ <b>{'Ligamento' if ligar else 'Desligamento'} automático das {h['hora']}</b>: "
+                 f"{'ligando' if ligar else 'desligando'} {len(lst)} aparelho(s) ({B.esc(quem)}).\n"
+                 + ", ".join(B.esc(u["nome"]) for u in lst[:15]))
+        m = await avisar(bot, texto)
+        chat, top = destino()
+        await pedir(bot, ligar, lst, f"horario:{h['hora']}", chat, m.message_id if m else None, texto,
+                    editar=False)
+    est["horarios_feitos"] = feitos_h
+    B.gravar(_arq("ac_estado.json"), est)
+
+
+async def cmd_configurar_ac(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    if update.effective_chat.type == "private":
+        await msg.reply_text("Envie este comando DENTRO do tópico do grupo que vai receber os avisos do ar.")
+        return
+    if str(update.effective_user.id) != str(B.CFG.get("gestor_chat_id")):
+        await msg.reply_text("Só o gestor pode configurar.")
+        return
+    topico = msg.message_thread_id if msg.is_topic_message else 0
+    B.salvar_ajuste(ac_grupo_chat_id=update.effective_chat.id, ac_topico_id=topico)
+    await msg.reply_text("✅ Pronto! Os avisos do ar-condicionado (erros e horários automáticos) vão chegar aqui.")
+
+
+def registrar_handlers(app):
+    app.add_handler(CommandHandler(["ac", "ar"], cmd_ac))
+    app.add_handler(CommandHandler("ac_horario", cmd_ac_horario))
+    app.add_handler(CommandHandler("ac_horarios", cmd_ac_horario))
+    app.add_handler(CommandHandler("configurar_ac", cmd_configurar_ac))
+    app.add_handler(CallbackQueryHandler(botao, pattern=r"^ac\|"))
+    app.add_handler(CallbackQueryHandler(botao_horario, pattern=r"^ach\|"))
+    if app.job_queue:
+        app.job_queue.run_repeating(vigiar, interval=30, first=45, name="ac_vigiar")

@@ -5568,6 +5568,8 @@ COMANDOS_TXT = (
     "• /semana – resumo da semana passada (/semana atual = semana corrente)\n"
     "• /fila – fila de espera da Tagme agora\n"
     "• /reservas – reservas de amanhã (/reservas hoje, /reservas 25/12)\n"
+    "• /ac – ar-condicionado: quem está ligado, erros, ligar/desligar\n"
+    "• /ac_horario 23:30 – desligar o ar todo dia nesse horário (/ac_horarios lista)\n"
     "• /alerta – manda um alerta 🚨 para o tópico que você escolher\n"
     "• /reenviar – manda de novo algo que não chegou\n"
     "• /bar – situação das rotinas do bar + farol (no privado)\n"
@@ -5585,6 +5587,7 @@ COMANDOS_TXT = (
     "• /configurar_fechamento – dentro do grupo de fechamento\n"
     "• /configurar_reservas – dentro do tópico que vai receber as reservas da Tagme\n"
     "• /configurar_fila – dentro do tópico que vai receber os alertas da fila de espera\n"
+    "• /configurar_ac – dentro do tópico que vai receber os avisos do ar-condicionado\n"
     "• /cadastrar Nome – colaborador se identifica (nome igual ao Leankeep)"
 )
 
@@ -6094,6 +6097,9 @@ def montar_app(token: str) -> Application:
     TODO.registrar_handlers(app)
     ACS.setup(_sys.modules[__name__])
     ACS.registrar_handlers(app)
+    import ac_bot as ACB
+    ACB.setup(_sys.modules[__name__])
+    ACB.registrar_handlers(app)
     from telegram.ext import TypeHandler
     app.add_handler(TypeHandler(Update, guardar_pessoa), group=-1)  # guarda nome/@ de quem fala com o robô
     app.add_handler(CommandHandler("start", cmd_start))

@@ -1,0 +1,162 @@
+"""Ar-condicionado (central LG AC Smart 5) pelo notebook da loja.
+
+A central só existe na rede da loja, e o robô principal roda na nuvem. Então:
+  • NOTEBOOK (automação "Local", a cada ~1 min): lê os pedidos de ligar/desligar que o robô deixou
+    no ramo "pedidos", executa na central, lê como estão os aparelhos e põe tudo no retrato local.enc.
+  • NUVEM (robô): mostra a imagem, avisa erros, agenda desligamentos e grava os pedidos.
+Os pedidos vão cifrados. Pedido com mais de 10 minutos NÃO é executado (o notebook pode ter ficado
+desligado; não faz sentido ligar/desligar algo horas depois do que foi pedido).
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import secrets
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+import httpx
+
+RAMO_PED = "pedidos"
+ARQ_PED = "pedidos.enc"
+VALIDADE_PEDIDO_MIN = 10
+
+
+def _repo() -> str:
+    return os.getenv("GITHUB_REPOSITORY") or "pedromterceiro3-droid/robo-cb-jundiai"
+
+
+def _api(metodo: str, caminho: str, **kw):
+    tok = os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
+    if not tok:
+        raise RuntimeError("sem GITHUB_TOKEN para falar com o GitHub")
+    h = {"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"}
+    h.update(kw.pop("headers", {}))
+    return httpx.request(metodo, f"https://api.github.com/repos/{_repo()}{caminho}", headers=h, timeout=30, **kw)
+
+
+def cifrar_pedidos(d: dict) -> bytes:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from tagme_local import _chave
+    n = secrets.token_bytes(12)
+    return b"PED1" + n + AESGCM(_chave()).encrypt(n, json.dumps(d, ensure_ascii=False).encode(), b"ped1")
+
+
+def decifrar_pedidos(b: bytes) -> dict:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from tagme_local import _chave
+    if not b.startswith(b"PED1"):
+        raise RuntimeError("arquivo de pedidos inválido")
+    return json.loads(AESGCM(_chave()).decrypt(b[4:16], b[16:], b"ped1").decode("utf-8"))
+
+
+def baixar_pedidos() -> tuple[list[dict], str | None]:
+    """(pedidos, sha do arquivo). Ramo/arquivo ainda não existe = nenhum pedido."""
+    r = _api("GET", f"/contents/{ARQ_PED}", params={"ref": RAMO_PED})
+    if r.status_code == 404:
+        return [], None
+    r.raise_for_status()
+    j = r.json()
+    return decifrar_pedidos(base64.b64decode(j["content"])).get("pedidos", []), j.get("sha")
+
+
+def _garantir_ramo():
+    r = _api("GET", f"/git/ref/heads/{RAMO_PED}")
+    if r.status_code == 200:
+        return
+    base = _api("GET", "/git/ref/heads/main")
+    base.raise_for_status()
+    _api("POST", "/git/refs", json={"ref": f"refs/heads/{RAMO_PED}",
+                                     "sha": base.json()["object"]["sha"]}).raise_for_status()
+
+
+def novo_pedido(ligar: bool, unidades: list[dict], origem: str) -> dict:
+    """Grava um pedido (nuvem). unidades: [{"id","nome","lp_oper"}]. Devolve o pedido."""
+    p = {"id": uuid.uuid4().hex[:12], "ts": datetime.now(timezone.utc).isoformat(), "ligar": bool(ligar),
+         "alvos": [{"id": u["id"], "nome": u["nome"], "lp": u.get("lp_oper")} for u in unidades],
+         "origem": origem}
+    for tentativa in range(3):
+        _garantir_ramo()
+        lista, sha = baixar_pedidos()
+        agora = time.time()
+        lista = [x for x in lista if agora - datetime.fromisoformat(x["ts"]).timestamp() < 3600][-30:]
+        lista.append(p)
+        corpo = {"message": "pedido ar", "branch": RAMO_PED,
+                 "content": base64.b64encode(cifrar_pedidos({"pedidos": lista})).decode()}
+        if sha:
+            corpo["sha"] = sha
+        r = _api("PUT", f"/contents/{ARQ_PED}", json=corpo)
+        if r.status_code in (200, 201):
+            return p
+        if r.status_code not in (409, 422):
+            r.raise_for_status()
+        time.sleep(1.5)  # outro pedido gravou ao mesmo tempo: tenta de novo
+    raise RuntimeError("não consegui gravar o pedido no GitHub")
+
+
+# ------------------------------------------------------------------ notebook
+def rodada_notebook(guarda: Path) -> dict:
+    """Executa os pedidos novos e lê a central. Devolve a parte "ac" do retrato."""
+    import acsmart
+    arq_feitos = guarda / "ac_feitos.json"
+    try:
+        feitos = json.loads(arq_feitos.read_text(encoding="utf-8"))
+    except Exception:
+        feitos = {}
+    out = {"gerado": datetime.now(timezone.utc).isoformat(), "unidades": [], "erro": None}
+    if not (os.getenv("ACSMART_USUARIO") and os.getenv("ACSMART_SENHA")):
+        out["erro"] = "faltam os segredos ACSMART_USUARIO e ACSMART_SENHA no GitHub"
+        out["feitos"] = feitos
+        return out
+    try:
+        pedidos, _ = baixar_pedidos()
+    except Exception as e:
+        pedidos = []
+        print(f"AC: não li os pedidos: {e}")
+    c = acsmart.Central()
+    try:
+        c.entrar()
+        unid = c.unidades()
+        por_id = {u["id"]: u for u in unid}
+        mexeu = False
+        for p in pedidos:
+            if p["id"] in feitos:
+                continue
+            idade = (datetime.now(timezone.utc) - datetime.fromisoformat(p["ts"])).total_seconds() / 60
+            if idade > VALIDADE_PEDIDO_MIN:
+                feitos[p["id"]] = {"ok": False, "msg": "pedido expirou (o notebook demorou a ver)", "em": out["gerado"]}
+                continue
+            try:
+                lps = [(por_id.get(a["id"]) or {}).get("lp_oper") or a.get("lp") for a in p["alvos"]]
+                c.ligar_desligar(lps, p["ligar"])
+                feitos[p["id"]] = {"ok": True, "msg": "enviado à central", "em": out["gerado"]}
+                mexeu = True
+                print(f"AC: pedido {p['id']} ({'ligar' if p['ligar'] else 'desligar'} {len(lps)}) enviado")
+            except Exception as e:
+                feitos[p["id"]] = {"ok": False, "msg": f"a central recusou: {str(e)[:150]}", "em": out["gerado"]}
+        if mexeu:
+            time.sleep(6)  # dá tempo da central atualizar o estado
+            unid = c.unidades()
+            por_id = {u["id"]: u for u in unid}
+            for p in pedidos:  # confere se ficou como pedido
+                f = feitos.get(p["id"])
+                if f and f.get("ok") and f.get("msg") == "enviado à central":
+                    errados = [a["nome"] for a in p["alvos"] if (por_id.get(a["id"]) or {}).get("ligado") != p["ligar"]]
+                    f["msg"] = "confirmado na central" if not errados else \
+                        "enviado, mas a central ainda não mostra a mudança em: " + ", ".join(errados[:8])
+        out["unidades"] = unid
+    except Exception as e:
+        out["erro"] = f"não consegui ler a central: {str(e)[:200]}"
+    finally:
+        c.sair()
+    # guarda só os últimos 2 dias de pedidos feitos
+    corte = time.time() - 2 * 86400
+    feitos = {k: v for k, v in feitos.items() if datetime.fromisoformat(v["em"]).timestamp() > corte}
+    arq_feitos.write_text(json.dumps(feitos, ensure_ascii=False), encoding="utf-8")
+    out["feitos"] = feitos
+    print(f"AC: {sum(u['ligado'] for u in out['unidades'])} ligados de {len(out['unidades'])}"
+          + (f" | {out['erro']}" if out["erro"] else ""))
+    return out

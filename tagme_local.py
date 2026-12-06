@@ -55,15 +55,31 @@ class TagmeCache:
         self._lido = 0.0
         self.falhas, self.pausa_ate, self.ultimo_erro = 0, 0.0, ""
 
-    def _carregar(self) -> dict:
-        if self._dados is not None and time.time() - self._lido < 60:
-            return self._dados
-        url = f"https://raw.githubusercontent.com/{self.repo}/{RAMO}/{ARQ}?t={int(time.time())}"
-        r = httpx.get(url, timeout=30, follow_redirects=True)
+    def baixar(self, max_idade_seg: int = 50) -> dict:
+        """O retrato inteiro do notebook (Tagme + ar-condicionado), sem validar a parte da Tagme."""
+        if getattr(self, "_bruto", None) is not None and time.time() - self._bruto_em < max_idade_seg:
+            return self._bruto
+        tok = os.getenv("GITHUB_TOKEN")
+        if tok:  # pela API: sem o cache de ~5 min do raw.githubusercontent
+            r = httpx.get(f"https://api.github.com/repos/{self.repo}/contents/{ARQ}?ref={RAMO}", timeout=30,
+                          follow_redirects=True, headers={"Authorization": f"Bearer {tok}",
+                                                          "Accept": "application/vnd.github.raw"})
+            if r.status_code not in (200, 404):
+                tok = None
+        if not tok:
+            url = f"https://raw.githubusercontent.com/{self.repo}/{RAMO}/{ARQ}?t={int(time.time())}"
+            r = httpx.get(url, timeout=30, follow_redirects=True)
         if r.status_code == 404:
             raise RuntimeError("o notebook ainda não enviou dados da Tagme (automação Local não rodou)")
         r.raise_for_status()
         d = decifrar(r.content)
+        self._bruto, self._bruto_em = d, time.time()
+        return d
+
+    def _carregar(self) -> dict:
+        if self._dados is not None and time.time() - self._lido < 60:
+            return self._dados
+        d = self.baixar()
         if d.get("erro") and not d.get("fila_ok"):
             raise RuntimeError(f"o notebook não conseguiu ler a Tagme: {d['erro']}")
         gerado = datetime.fromisoformat(d["gerado"])

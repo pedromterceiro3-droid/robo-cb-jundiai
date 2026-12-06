@@ -14,7 +14,8 @@ PASTA = Path(__file__).parent
 SAIDA = PASTA / "para_github"
 ENV = PASTA / ".env"
 ARQUIVOS = ["bot.py", "bar.py", "legado.py", "cardapio.py", "cardapio_imagem.py", "relatorio_semanal.py", "leankeep.py", "tagme.py", "config.toml", "requirements.txt",
-            "rodada.py", "cofre.py", "exportar.py", "nfstock.py", "nfs_bot.py", "todo.py", "acsmart.py"]
+            "rodada.py", "cofre.py", "exportar.py", "nfstock.py", "nfs_bot.py", "todo.py", "acsmart.py", "ac_bot.py", "ac_local.py", "ac_imagem.py",
+            "fila_imagem.py", "tagme_local.py"]
 
 if not ENV.exists():
     raise SystemExit("ERRO: não achei o arquivo .env nesta pasta.")

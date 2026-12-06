@@ -58,6 +58,12 @@ def main():
         except Exception as e:
             print(f"Tagme falhou: {e}")
             ret = {"gerado": datetime.now(timezone.utc).isoformat(), "erro": str(e)[:300]}
+    try:  # ar-condicionado: nunca atrapalha a Tagme
+        import ac_local
+        ret["ac"] = ac_local.rodada_notebook(GUARDA)
+    except Exception as e:
+        print(f"AC falhou: {e}")
+        ret["ac"] = {"gerado": datetime.now(timezone.utc).isoformat(), "unidades": [], "erro": str(e)[:200]}
     b = TL.cifrar(ret)
     saida.write_bytes(b)
     copia.write_bytes(b)

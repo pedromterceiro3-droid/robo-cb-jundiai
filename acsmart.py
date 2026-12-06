@@ -5,6 +5,7 @@ Só funciona quando o robô roda num computador DENTRO da rede da loja
 """
 from __future__ import annotations
 
+import os
 import re
 
 import httpx
@@ -20,6 +21,8 @@ def setup(modulo_bot):
 
 
 def ip() -> str:
+    if B is None:  # rodando sozinho no notebook (AC_DADOS.bat)
+        return os.getenv("ACSMART_IP", "192.168.19.71")
     return (B.CFG.get("ac_smart", {}) or {}).get("ip", "192.168.19.71")
 
 
@@ -113,6 +116,7 @@ class Central:
                                        "Accept": "application/json, text/plain, */*"})
         self.guid = str(uuid.uuid4())
         self.logado = False
+        self.user_id = None
 
     def entrar(self):
         if not self.usuario or not self.senha:
@@ -130,6 +134,7 @@ class Central:
                    "Over": "limite de usuários conectados atingido"}.get(res, f"resposta {r.status_code}")
             raise RuntimeError(f"a central recusou o login: {msg}")
         self.logado = True
+        self.user_id = _id_usuario(d.get("userInfo"))
         return d
 
     def sair(self):
@@ -152,6 +157,81 @@ class Central:
             return r.json()
         except Exception:
             return r.text
+
+
+    def unidades(self) -> list[dict]:
+        """Unidades internas (evaporadoras) já resumidas: nome, ligado, erro, temperaturas…"""
+        p = self.pontos()
+        lista = p.get("cp_list", []) if isinstance(p, dict) else p
+        nomes = {c.get("id"): c.get("name") for c in lista}
+        saida = []
+        for c in lista:
+            if c.get("type_id") != TIPO_INTERNA:
+                continue
+            a = {x.get("attr_code"): x for x in c.get("cp_attr_list", [])}
+            v = lambda k: (a.get(k) or {}).get("lp_value")
+            saida.append({
+                "id": c.get("id"), "nome": c.get("name"), "externa": nomes.get(c.get("parent_id")),
+                "ligado": str(v("oper")).upper() == "ON", "erro": str(v("error") or "0"),
+                "modo": v("ac_mode"), "temp": _f(v("ac_roomtemp")), "alvo": _f(v("ac_settemp")),
+                "vent": v("ac_fanspeed"), "filtro": str(v("ac_filter")).upper() == "ON",
+                "agenda": str(v("schedule")).upper() == "ON", "tipo": v("dmodel"),
+                "lp_oper": (a.get("oper") or {}).get("lp_id"),
+            })
+        return saida
+
+    def ligar_desligar(self, lp_ids: list[int], ligar: bool):
+        """Mesmo comando que a tela da central manda ao clicar em Ligar/Desligar."""
+        valor = "ON" if ligar else "OFF"
+        lista = [{"id": int(i), "by_who": self.user_id or 1, "point_value": valor} for i in lp_ids if i is not None]
+        if not lista:
+            raise RuntimeError("nenhum aparelho para comandar")
+        r = self.c.post("/api/wapi/ps/set_values", json={"params": {"value_list": lista}})
+        r.raise_for_status()
+        try:
+            return r.json()
+        except Exception:
+            return r.text
+
+
+TIPO_INTERNA = 262144
+CHAVE_TELA = "W03Cv48tslpT1C0iH37a134C6Y01E"  # chave pública que a própria tela da central usa
+
+
+def _f(x):
+    try:
+        return float(x)
+    except Exception:
+        return None
+
+
+def _id_usuario(user_info) -> int | None:
+    """A central devolve os dados do usuário cifrados no formato do CryptoJS (Salted__ + AES-256-CBC)."""
+    if not user_info:
+        return None
+    try:
+        import base64
+        import hashlib
+        import json
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        bruto = base64.b64decode(str(user_info))
+        if bruto[:8] != b"Salted__":
+            return None
+        sal, cif = bruto[8:16], bruto[16:]
+        senha, d, ult = CHAVE_TELA.encode(), b"", b""
+        while len(d) < 48:
+            ult = hashlib.md5(ult + senha + sal).digest()
+            d += ult
+        dec = Cipher(algorithms.AES(d[:32]), modes.CBC(d[32:48])).decryptor()
+        txt = dec.update(cif) + dec.finalize()
+        txt = txt[:-txt[-1]].decode("utf-8")
+        u = json.loads(txt)
+        for k in ("id", "user_id", "userId", "uid"):
+            if str(u.get(k, "")).isdigit():
+                return int(u[k])
+    except Exception:
+        return None
+    return None
 
 
 def despejar() -> str:
