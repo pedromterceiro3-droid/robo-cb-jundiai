@@ -53,6 +53,7 @@ jobs:
           ROBO_ENV: ${{ secrets.ROBO_ENV }}
           ACSMART_USUARIO: ${{ secrets.ACSMART_USUARIO }}   # login da central do ar (segredos separados)
           ACSMART_SENHA: ${{ secrets.ACSMART_SENHA }}
+          GITHUB_TOKEN: ${{ github.token }}   # lê os dados da Tagme do notebook sem o atraso do cache
         run: python rodada.py
 
       - name: Guardar dados
