@@ -16,7 +16,7 @@ jobs:
   rodada:
     # Robô principal: sempre na nuvem. O notebook da loja tem a automação separada "Local" (local.yml).
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 65          # rodada longa: ~50 min ouvindo o Telegram (botões respondem na hora)
     defaults:
       run:
         shell: bash               # no notebook (Windows) usa o Git Bash
