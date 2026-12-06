@@ -237,7 +237,7 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         await q.answer("Enviando…")
         txt = (f"⏳ Pedido para <b>{'ligar' if ligar else 'desligar'}</b> {B.esc(nome_alvo(quem, ac))}"
-               f" ({len(lst)} aparelho(s)) enviado ao notebook da loja. A central responde em até 2 minutos.")
+               f" ({len(lst)} aparelho(s)) enviado ao notebook da loja. O resultado aparece aqui em alguns minutos.")
         await pedir(context.bot, ligar, lst, f"telegram:{q.from_user.id}", q.message.chat.id,
                     q.message.message_id, txt, editar=True)
 
@@ -353,13 +353,13 @@ async def vigiar(context: ContextTypes.DEFAULT_TYPE):
     mudou = False
     for pid, p in list(pend.items()):
         f = feitos.get(pid)
-        if not f and time.time() - p["ts"] < 15 * 60:
+        if not f and time.time() - p["ts"] < 30 * 60:
             continue
         if f:
             ok = f.get("ok") and f.get("msg", "").startswith("confirmado")
             res = f"Resultado: {f.get('msg', '')} " + ("✅" if ok else "⚠️")
         else:
-            res = "O notebook da loja não respondeu em 15 minutos. O pedido não foi feito ⚠️"
+            res = "O notebook da loja não respondeu em 30 minutos. O pedido não foi feito ⚠️"
         txt = f"{p['texto'].replace('⏳ ', '')}\n\n{B.esc(res)}\nVer como ficou: /ac"
         try:
             if p.get("msg"):
@@ -404,7 +404,7 @@ async def vigiar(context: ContextTypes.DEFAULT_TYPE):
         hh, mm = map(int, h["hora"].split(":"))
         alvo = hj.replace(hour=hh, minute=mm, second=0, microsecond=0)
         chave = f"{hj.date().isoformat()}|{h['hora']}|{h.get('filtro', '')}|{int(bool(h.get('ligar')))}"
-        if chave in feitos_h or not (alvo <= hj < alvo + timedelta(minutes=10)):
+        if chave in feitos_h or not (alvo <= hj < alvo + timedelta(minutes=40)):
             continue
         feitos_h[chave] = True
         ligar = bool(h.get("ligar"))

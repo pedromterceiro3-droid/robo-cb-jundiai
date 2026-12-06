@@ -116,9 +116,30 @@ def rodada_notebook(guarda: Path) -> dict:
     except Exception as e:
         pedidos = []
         print(f"AC: não li os pedidos: {e}")
+    # login recusado: espera 30 min antes de tentar de novo (tentar a cada minuto pode BLOQUEAR o usuário
+    # na central). Se os segredos mudarem, tenta na hora.
+    import hashlib
+    arq_bloq = guarda / "ac_login_recusado.json"
+    marca = hashlib.sha256((os.getenv("ACSMART_USUARIO", "").strip() + "\n"
+                            + os.getenv("ACSMART_SENHA", "").strip("\r\n")).encode()).hexdigest()[:16]
+    try:
+        bloq = json.loads(arq_bloq.read_text(encoding="utf-8"))
+    except Exception:
+        bloq = {}
+    if bloq.get("marca") == marca and time.time() - bloq.get("em", 0) < 30 * 60:
+        out["erro"] = (bloq.get("msg", "a central recusou o login") +
+                       " (nova tentativa em até 30 min, ou na hora se você trocar os segredos)")
+        out["feitos"] = feitos
+        return out
     c = acsmart.Central()
     try:
-        c.entrar()
+        try:
+            c.entrar()
+        except RuntimeError as e:
+            if "recusou o login" in str(e):
+                arq_bloq.write_text(json.dumps({"marca": marca, "em": time.time(), "msg": str(e)}), encoding="utf-8")
+            raise
+        arq_bloq.unlink(missing_ok=True)
         unid = c.unidades()
         por_id = {u["id"]: u for u in unid}
         mexeu = False
