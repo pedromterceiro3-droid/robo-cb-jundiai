@@ -397,6 +397,10 @@ async def cmd_ac_horario(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def botao_horario(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     partes = q.data.split("|")
+    if partes[1] == "tst":
+        await q.answer("Isso é só um TESTE: nada foi adiado nem desligado. No aviso de verdade, este botão "
+                       "funciona.", show_alert=True)
+        return
     if partes[1] in ("ad", "ok"):
         await botao_aviso(update, context, partes[1], partes[2])
         return
@@ -601,6 +605,31 @@ async def botao_aviso(update, context, acao, k):
         await vigiar(context)
 
 
+async def cmd_ac_teste_aviso(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Manda no tópico do ar um exemplo do aviso de desligamento (os botões não fazem nada)."""
+    msg = update.effective_message
+    if not pode_mandar(update.effective_user.id):
+        await msg.reply_text("Só o gestor pode mandar o teste.")
+        return
+    try:
+        ac = await asyncio.to_thread(retrato)
+        lst = [u for u in ac["unidades"] if u.get("ligado")]
+    except Exception:
+        lst = []
+    hora = (_agora() + timedelta(minutes=AVISO_MIN())).strftime("%H:%M")
+    nomes = ", ".join(B.esc(u["nome"]) for u in lst[:15]) or "JERI 02, CANOA 02"
+    txt = (f"<b>TESTE – Ar-condicionado vai desligar às {hora}</b> ⏰\n"
+           f"{len(lst) or 2} aparelho(s) ligado(s) (todos): {nomes}"
+           f"\n\nAinda precisa? Toque em <b>Adiar {ADIAR_MIN()} min</b>.\n(Isto é só um teste: nada será desligado.)")
+    kb = Kb([[Bt(f"⏸️ Adiar {ADIAR_MIN()} min", callback_data="ach|tst"),
+              Bt("Pode desligar agora", callback_data="ach|tst")]])
+    m = await avisar(context.bot, txt, reply_markup=kb)
+    chat, _ = destino()
+    if str(chat) != str(update.effective_chat.id) or m is None:
+        await msg.reply_text("✅ Teste enviado no tópico do ar." if m else
+                             "Não sei para onde mandar: use /configurar_ac dentro do tópico do ar.")
+
+
 async def cmd_configurar_ac(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if update.effective_chat.type == "private":
@@ -619,6 +648,7 @@ def registrar_handlers(app):
     app.add_handler(CommandHandler("ac_horario", cmd_ac_horario))
     app.add_handler(CommandHandler("ac_horarios", cmd_ac_horario))
     app.add_handler(CommandHandler("configurar_ac", cmd_configurar_ac))
+    app.add_handler(CommandHandler(["ac_teste_aviso", "ac_testar_aviso"], cmd_ac_teste_aviso))
     app.add_handler(CallbackQueryHandler(botao, pattern=r"^ac\|"))
     app.add_handler(CallbackQueryHandler(botao_horario, pattern=r"^ach\|"))
     if app.job_queue:
