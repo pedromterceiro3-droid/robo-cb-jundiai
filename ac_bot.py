@@ -300,6 +300,19 @@ def horarios() -> list[dict]:
     return B.ler(_arq("ac_horarios.json"), [])
 
 
+DIAS = ["seg", "ter", "qua", "qui", "sex", "sab", "dom"]
+
+
+def dias_txt(dias) -> str:
+    if not dias or len(dias) == 7:
+        return "todo dia"
+    if sorted(dias) == [0, 1, 2, 3, 4]:
+        return "seg a sex"
+    if sorted(dias) == [5, 6]:
+        return "sáb e dom"
+    return ", ".join(DIAS[d] for d in sorted(dias))
+
+
 def tela_horarios() -> dict:
     hs = horarios()
     L = ["<b>Ar-condicionado: horários automáticos</b>", ""]
@@ -308,37 +321,77 @@ def tela_horarios() -> dict:
         L.append("Nenhum horário cadastrado.")
     for i, h in enumerate(hs):
         quem = h.get("filtro") or "todos"
-        L.append(f"• {h['hora']}: {'ligar' if h.get('ligar') else 'desligar'} {B.esc(quem)}")
-        kb.append([Bt(f"🗑️ Apagar {h['hora']} {quem[:20]}", callback_data=f"ach|d|{i}")])
-    L += ["", "Para cadastrar:", "/ac_horario 23:30 (desliga todos)",
-          "/ac_horario 23:30 JERI CANOA (só esses nomes)", "/ac_horario 10:00 ligar RECEPÇÃO"]
+        L.append(f"• {h['hora']} {'🟢 ligar' if h.get('ligar') else '⚪ desligar'} {B.esc(quem)}"
+                 f" ({dias_txt(h.get('dias'))})")
+        kb.append([Bt(f"🗑️ {h['hora']} {'ligar' if h.get('ligar') else 'desligar'} {quem[:18]}",
+                      callback_data=f"ach|d|{i}")])
+    L += ["", "Para cadastrar (uma linha por horário, pode mandar várias de uma vez):",
+          "/ac_horario 23:30 desligar todos", "/ac_horario 11:00 ligar JERI seg-sex",
+          "/ac_horario 12:00 ligar EVENTOS sab dom",
+          "Setores: JERI, CANOA, EVENTOS, RECEPÇÃO, BAR, APOIO (escritórios) ou o nome do aparelho."]
     return {"text": "\n".join(L), "parse_mode": ParseMode.HTML, "reply_markup": Kb(kb) if kb else None}
+
+
+def ler_linha(linha: str) -> dict:
+    """'11:00 ligar JERI seg-sex' -> {"hora","ligar","filtro","dias"}. Levanta ValueError se não entender."""
+    import re
+    toks = linha.replace(",", " ").split()
+    if not toks:
+        raise ValueError("linha vazia")
+    m = re.fullmatch(r"(\d{1,2})[:h](\d{2})", toks[0].lower())
+    if not m or int(m[1]) > 23 or int(m[2]) > 59:
+        raise ValueError(f"horário inválido em “{linha}”")
+    ligar, dias, filtro = False, set(), []
+    for t in toks[1:]:
+        n = B.normalizar(t).lower()
+        if n in ("ligar", "liga"):
+            ligar = True
+        elif n in ("desligar", "desliga", "todos", "todo", "dia", "tudo"):
+            continue
+        elif re.fullmatch(r"(seg|ter|qua|qui|sex|sab|dom)-(seg|ter|qua|qui|sex|sab|dom)", n):
+            i, j = (DIAS.index(x) for x in n.split("-"))
+            dias |= set(range(i, j + 1)) if i <= j else set(range(i, 7)) | set(range(0, j + 1))
+        elif n[:3] in DIAS and (len(n) == 3 or n.startswith(("segunda", "terca", "quarta", "quinta", "sexta",
+                                                             "sabado", "domingo"))):
+            dias.add(DIAS.index(n[:3]))
+        else:
+            filtro.append(t)
+    return {"hora": f"{int(m[1]):02d}:{m[2]}", "ligar": ligar, "filtro": " ".join(filtro),
+            "dias": sorted(dias) if dias and len(dias) < 7 else []}
 
 
 async def cmd_ac_horario(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
-    if not context.args:
+    texto = (msg.text or "").split(None, 1)
+    corpo = texto[1] if len(texto) > 1 else ""
+    if not corpo.strip():
         await msg.reply_text(**tela_horarios())
         return
     if not pode_mandar(update.effective_user.id):
         await msg.reply_text("Só o gestor pode cadastrar horários do ar.")
         return
-    import re
-    m = re.fullmatch(r"(\d{1,2})[:h](\d{2})", context.args[0].lower())
-    if not m or int(m[1]) > 23 or int(m[2]) > 59:
-        await msg.reply_text("Use assim: /ac_horario 23:30  ou  /ac_horario 23:30 JERI CANOA")
-        return
-    resto = [a for a in context.args[1:]]
-    ligar = bool(resto) and B.normalizar(resto[0]).lower() == "ligar"
-    if resto and B.normalizar(resto[0]).lower() in ("ligar", "desligar"):
-        resto = resto[1:]
-    h = {"hora": f"{int(m[1]):02d}:{m[2]}", "filtro": " ".join(resto).strip(), "ligar": ligar}
-    hs = horarios()
-    hs.append(h)
-    hs.sort(key=lambda x: x["hora"])
-    B.gravar(_arq("ac_horarios.json"), hs)
-    await msg.reply_text(f"✅ Todo dia às {h['hora']} o robô vai {'ligar' if ligar else 'desligar'} "
-                         f"{h['filtro'] or 'todos os aparelhos'}.\nO aviso sai no tópico do ar.")
+    novos, erros = [], []
+    for linha in corpo.splitlines():
+        linha = linha.strip().removeprefix("/ac_horario").strip().lstrip("•-* ")
+        if not linha:
+            continue
+        try:
+            novos.append(ler_linha(linha))
+        except ValueError as e:
+            erros.append(str(e))
+    hs = horarios() + novos
+    hs.sort(key=lambda x: (x["hora"], x.get("filtro", "")))
+    if novos:
+        B.gravar(_arq("ac_horarios.json"), hs)
+    L = []
+    if novos:
+        L.append(f"✅ {len(novos)} horário(s) cadastrado(s):")
+        L += [f"• {h['hora']} {'ligar' if h['ligar'] else 'desligar'} {h['filtro'] or 'todos'} ({dias_txt(h['dias'])})"
+              for h in novos]
+    if erros:
+        L.append("Não entendi: " + "; ".join(erros))
+    L.append("Lista completa: /ac_horarios")
+    await msg.reply_text("\n".join(L))
 
 
 async def botao_horario(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -359,8 +412,9 @@ async def botao_horario(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def _bate(nome: str, filtro: str) -> bool:
     if not filtro:
         return True
-    n = B.normalizar(nome)
-    return any(B.normalizar(p) in n for p in filtro.replace(",", " ").split())
+    n = B.normalizar(nome).upper()
+    a = B.normalizar(AI.area(nome)).upper()  # "APOIO", "ESCRITORIOS", "SALAO" também valem
+    return any(B.normalizar(p).upper() in n or B.normalizar(p).upper() in a for p in filtro.replace(",", " ").split())
 
 
 # ------------------------------------------------------------------ vigia (a cada 30 s)
@@ -438,6 +492,8 @@ async def vigiar(context: ContextTypes.DEFAULT_TYPE):
         hh, mm = map(int, h["hora"].split(":"))
         alvo = hj.replace(hour=hh, minute=mm, second=0, microsecond=0)
         chave = f"{hj.date().isoformat()}|{h['hora']}|{h.get('filtro', '')}|{int(bool(h.get('ligar')))}"
+        if h.get("dias") and hj.weekday() not in h["dias"]:
+            continue
         if chave in feitos_h or not (alvo <= hj < alvo + timedelta(minutes=40)):
             continue
         feitos_h[chave] = True
