@@ -37,6 +37,9 @@ jobs:
           ROBO_ENV: ${{ secrets.ROBO_ENV }}
           TAGME_EMAIL: ${{ secrets.TAGME_EMAIL }}   # opcional: se existir, vale mais que o do ROBO_ENV
           TAGME_SENHA: ${{ secrets.TAGME_SENHA }}
+          ACSMART_USUARIO: ${{ secrets.ACSMART_USUARIO }}   # login da central do ar
+          ACSMART_SENHA: ${{ secrets.ACSMART_SENHA }}
+          GITHUB_TOKEN: ${{ github.token }}                 # lê os pedidos de ligar/desligar
           GH_URL: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
         run: |
           # O agendamento do GitHub atrasa (às vezes 20-30 min). Por isso cada execução
