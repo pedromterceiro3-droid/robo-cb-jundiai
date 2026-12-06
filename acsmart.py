@@ -177,8 +177,18 @@ class Central:
                 "vent": v("ac_fanspeed"), "filtro": str(v("ac_filter")).upper() == "ON",
                 "agenda": str(v("schedule")).upper() == "ON", "tipo": v("dmodel"),
                 "lp_oper": (a.get("oper") or {}).get("lp_id"),
+                "lp_alvo": (a.get("ac_settemp") or {}).get("lp_id"),
             })
         return saida
+
+    def definir(self, lp_ids: list[int], valor: str):
+        """Grava um valor (ex.: temperatura de ajuste "24") nos pontos, como a tela da central faz."""
+        lista = [{"id": int(i), "by_who": self.user_id or 1, "point_value": str(valor)} for i in lp_ids if i is not None]
+        if not lista:
+            raise RuntimeError("nenhum aparelho para comandar")
+        r = self.c.post("/api/wapi/ps/set_values", json={"params": {"value_list": lista}})
+        r.raise_for_status()
+        return r.text
 
     def ligar_desligar(self, lp_ids: list[int], ligar: bool):
         """Mesmo comando que a tela da central manda ao clicar em Ligar/Desligar."""

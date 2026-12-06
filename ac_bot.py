@@ -84,10 +84,17 @@ def _ico(u):
 
 
 # ------------------------------------------------------------------ telas
+def kb_menu():
+    return Kb([[Bt("🔌 Ligar / desligar um aparelho", callback_data="ac|m")],
+               [Bt("🏷️ Por área", callback_data="ac|a"), Bt("🔎 Quem está ligado", callback_data="ac|cfn")],
+               [Bt("⏰ Horários", callback_data="ac|h"), Bt("📷 Ver imagem", callback_data="ac|img")],
+               [Bt("Fechar", callback_data="ac|x")]])
+
+
 def kb_principal():
     return Kb([[Bt("🔌 Ligar / desligar um aparelho", callback_data="ac|m")],
                [Bt("🏷️ Por área", callback_data="ac|a"), Bt("⏰ Horários", callback_data="ac|h")],
-               [Bt("🔄 Atualizar", callback_data="ac|r")]])
+               [Bt("🔎 Quem está ligado", callback_data="ac|cfn"), Bt("🔄 Atualizar", callback_data="ac|r")]])
 
 
 def legenda(ac) -> str:
@@ -113,7 +120,9 @@ async def cmd_ac(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def _volta_cb(volta: str) -> str:
-    """'m' = lista geral; 'ar.2' = aparelhos da área 2."""
+    """'m' = lista geral; 'ar.2' = aparelhos da área 2; 'cf' = veio da conferência (só fecha)."""
+    if volta == "cf":
+        return "ac|x"
     return "ac|ar|" + volta.split(".")[1] if volta.startswith("ar.") else "ac|m"
 
 
@@ -140,11 +149,11 @@ def kb_unidades(ac, area_i: int | None = None):
             grupo.append(Bt(f"⚪ Desligar todos ({on})", callback_data=f"ac|c|0|a{area_i}|{volta}"))
         if grupo:
             linhas.append(grupo)
-        linhas.append([Bt("⬅️ Áreas", callback_data="ac|a"), Bt("Fechar", callback_data="ac|x")])
+        linhas.append([Bt("⬅️ Áreas", callback_data="ac|a"), Bt("☰ Menu do ar", callback_data="ac|menu")])
     else:
         if on:
             linhas.append([Bt(f"⚪ Desligar TODOS os ligados ({on})", callback_data="ac|c|0|all|m")])
-        linhas.append([Bt("Fechar", callback_data="ac|x")])
+        linhas.append([Bt("☰ Menu do ar", callback_data="ac|menu"), Bt("Fechar", callback_data="ac|x")])
     return Kb(linhas)
 
 
@@ -158,7 +167,7 @@ def kb_areas(ac):
         err = any(str(x.get("erro", "0")) not in ("0", "") for x in lst)
         linhas.append([Bt(f"{'🔴' if err else '🟢' if on else '⚪'} {a} · {on}/{len(lst)} ligados",
                           callback_data=f"ac|ar|{i}")])
-    linhas.append([Bt("Fechar", callback_data="ac|x")])
+    linhas.append([Bt("☰ Menu do ar", callback_data="ac|menu"), Bt("Fechar", callback_data="ac|x")])
     return Kb(linhas)
 
 
@@ -167,6 +176,8 @@ def alvos(ac, ligar: bool, quem: str) -> list[dict]:
     u = ac["unidades"]
     if quem == "all":
         sel = u
+    elif quem == "ev":
+        sel = [x for x in u if evitar_bate(x["nome"])]
     elif quem.startswith("a"):
         a = AI.ORDEM[int(quem[1:])]
         sel = [x for x in u if AI.area(x["nome"]) == a]
@@ -178,6 +189,8 @@ def alvos(ac, ligar: bool, quem: str) -> list[dict]:
 def nome_alvo(quem: str, ac) -> str:
     if quem == "all":
         return "todos os aparelhos"
+    if quem == "ev":
+        return "os que não deveriam estar ligados"
     if quem.startswith("a"):
         return AI.ORDEM[int(quem[1:])]
     x = next((x for x in ac["unidades"] if str(x["id"]) == quem), None)
@@ -206,16 +219,44 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             await q.answer("Já está atualizado")
         return
+    async def tela(texto, kb):
+        # da imagem: menu novo embaixo; de um menu em texto: troca o próprio menu (navegação)
+        if q.message.photo:
+            await q.message.reply_text(B.limpar_texto(texto), parse_mode=ParseMode.HTML, reply_markup=kb)
+        else:
+            await q.edit_message_text(B.limpar_texto(texto), parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    if acao == "menu":
+        await q.answer()
+        await tela(legenda(ac) + "\n\nO que você quer fazer?", kb_menu())
+        return
     if acao == "h":
         await q.answer()
-        await q.message.reply_text(**tela_horarios())
+        t = tela_horarios()
+        await tela(t["text"], t["reply_markup"])
+        return
+    if acao == "cfn":
+        await q.answer()
+        txt, kb = texto_conferencia(ac, _agora().strftime("%H:%M"))
+        await tela(txt, kb or Kb([[Bt("☰ Menu do ar", callback_data="ac|menu")]]))
+        return
+    if acao == "img":
+        await q.answer()
+        png = await asyncio.to_thread(AI.desenhar, ac["unidades"], ac.get("gerado"))
+        await q.message.reply_photo(io.BytesIO(png), caption=legenda(ac), parse_mode=ParseMode.HTML,
+                                    reply_markup=kb_principal())
         return
     if not pode_mandar(q.from_user.id):
         await q.answer("Só o gestor pode ligar/desligar o ar pelo robô.", show_alert=True)
         return
+    if acao in ("tp", "tn"):  # pergunta "ajustar para 24°?"
+        await botao_ajuste(q, context, acao, partes[2], ac)
+        return
+    volta_pedida = partes[4] if acao == "c" and len(partes) > 4 else (partes[3] if acao == "u" and len(partes) > 3 else "")
+
     async def mostrar(texto, kb):
-        # a partir da imagem: manda um menu novo; dentro de um menu: troca o próprio menu
-        if q.message.photo:
+        # a partir da imagem ou da conferência: manda um menu novo; dentro de um menu: troca o próprio menu
+        if q.message.photo or volta_pedida == "cf":
             await q.message.reply_text(B.limpar_texto(texto), parse_mode=ParseMode.HTML, reply_markup=kb)
         else:
             await q.edit_message_text(B.limpar_texto(texto), parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -247,7 +288,7 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             + (f"\nCom erro: {AI.erro_txt(x['erro'])}" if erro else "")
             + f"\n\n{'Ligar' if ligar else 'Desligar'} só este aparelho?",
             Kb([[Bt(f"✅ Sim, {'ligar' if ligar else 'desligar'}", callback_data=f"ac|s|{int(ligar)}|{x['id']}"),
-                 Bt("⬅️ Voltar", callback_data=_volta_cb(volta))]]))
+                 Bt("Cancelar" if volta == "cf" else "⬅️ Voltar", callback_data=_volta_cb(volta))]]))
     elif acao == "c":
         ligar, quem = partes[2] == "1", partes[3]
         volta = partes[4] if len(partes) > 4 else "m"
@@ -262,7 +303,7 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"\n{B.esc(nomes)}",
             Kb([[Bt(f"✅ Sim, {'ligar' if ligar else 'desligar'} {len(lst)}",
                     callback_data=f"ac|s|{partes[2]}|{quem}"),
-                 Bt("⬅️ Voltar", callback_data=_volta_cb(volta))]]))
+                 Bt("Cancelar" if volta == "cf" else "⬅️ Voltar", callback_data=_volta_cb(volta))]]))
     elif acao == "s":
         ligar, quem = partes[2] == "1", partes[3]
         lst = alvos(ac, ligar, quem)
@@ -276,10 +317,10 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     q.message.message_id, txt, editar=True)
 
 
-async def pedir(bot, ligar, lst, origem, chat, msg_id, texto, editar):
+async def pedir(bot, ligar, lst, origem, chat, msg_id, texto, editar, temp=None):
     import ac_local
     try:
-        p = await asyncio.to_thread(ac_local.novo_pedido, ligar, lst, origem)
+        p = await asyncio.to_thread(ac_local.novo_pedido, ligar, lst, origem, temp)
     except Exception as e:
         t = f"Não consegui mandar o pedido: {e}"
         if editar:
@@ -329,7 +370,8 @@ def tela_horarios() -> dict:
           "/ac_horario 23:30 desligar todos", "/ac_horario 11:00 ligar JERI seg-sex",
           "/ac_horario 12:00 ligar EVENTOS sab dom",
           "Setores: JERI, CANOA, EVENTOS, RECEPÇÃO, BAR, APOIO (escritórios) ou o nome do aparelho."]
-    return {"text": "\n".join(L), "parse_mode": ParseMode.HTML, "reply_markup": Kb(kb) if kb else None}
+    kb.append([Bt("☰ Menu do ar", callback_data="ac|menu")])
+    return {"text": "\n".join(L), "parse_mode": ParseMode.HTML, "reply_markup": Kb(kb)}
 
 
 def ler_linha(linha: str) -> dict:
@@ -401,8 +443,8 @@ async def botao_horario(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer("Isso é só um TESTE: nada foi adiado nem desligado. No aviso de verdade, este botão "
                        "funciona.", show_alert=True)
         return
-    if partes[1] in ("ad", "ok"):
-        await botao_aviso(update, context, partes[1], partes[2])
+    if partes[1] in ("ad", "ok", "mm", "mt", "mv"):
+        await botao_aviso(update, context, partes[1], partes[2], partes[3] if len(partes) > 3 else None)
         return
     if not pode_mandar(q.from_user.id):
         await q.answer("Só o gestor pode mudar os horários.", show_alert=True)
@@ -456,10 +498,11 @@ async def vigiar(context: ContextTypes.DEFAULT_TYPE):
             res = f"Resultado: {f.get('msg', '')} " + ("✅" if ok else "⚠️")
         else:
             res = "O notebook da loja não respondeu em 30 minutos. O pedido não foi feito ⚠️"
-        txt = f"{p['texto'].replace('⏳ ', '')}\n\n{B.esc(res)}\nVer como ficou: /ac"
+        txt = f"{p['texto'].replace('⏳ ', '')}\n\n{B.esc(res)}"
         try:
             if p.get("msg"):
-                await bot.edit_message_text(B.limpar_texto(txt), p["chat"], p["msg"], parse_mode=ParseMode.HTML)
+                await bot.edit_message_text(B.limpar_texto(txt), p["chat"], p["msg"], parse_mode=ParseMode.HTML,
+                                            reply_markup=Kb([[Bt("☰ Menu do ar", callback_data="ac|menu")]]))
             else:
                 await bot.send_message(p["chat"], B.limpar_texto(txt), parse_mode=ParseMode.HTML,
                                        **({"message_thread_id": p["top"]} if p.get("top") else {}))
@@ -495,6 +538,8 @@ async def vigiar(context: ContextTypes.DEFAULT_TYPE):
 
     # 3) horários automáticos (desligar: aviso N min antes, com botão de adiar)
     await horarios_tick(bot, ac, est)
+    await conferencias_tick(bot, ac, est)
+    await temperatura_tick(bot, ac, est)
     B.gravar(_arq("ac_estado.json"), est)
 
 
@@ -508,7 +553,42 @@ ADIAR_MIN = lambda: int(_cfg_ac().get("adiar_min", 30))
 
 def kb_aviso(k):
     return Kb([[Bt(f"⏸️ Adiar {ADIAR_MIN()} min", callback_data=f"ach|ad|{k}"),
-                Bt("Pode desligar agora", callback_data=f"ach|ok|{k}")]])
+                Bt("Pode desligar agora", callback_data=f"ach|ok|{k}")],
+               [Bt("✋ Manter alguns ligados", callback_data=f"ach|mm|{k}")]])
+
+
+def texto_aviso(it, lst) -> str:
+    prazo = datetime.fromisoformat(it["prazo"])
+    manter = set(it.get("manter") or [])
+    sai = [u for u in lst if str(u["id"]) not in manter]
+    fica = [u for u in lst if str(u["id"]) in manter]
+    L = [f"<b>Ar-condicionado vai desligar às {prazo:%H:%M}</b> ⏰"]
+    L.append(f"Vão desligar ({len(sai)}): " + (", ".join(B.esc(u["nome"]) for u in sai) or "nenhum"))
+    if fica:
+        L.append(f"Ficam ligados ({len(fica)}): " + ", ".join(B.esc(u["nome"]) for u in fica))
+    L += ["", f"Ainda precisa? <b>Adiar {ADIAR_MIN()} min</b> adia todos; "
+              "<b>Manter alguns ligados</b> escolhe quais não desligar."]
+    return "\n".join(L)
+
+
+def kb_manter(k, it, lst):
+    manter = set(it.get("manter") or [])
+    linhas, lin = [], []
+    for u in lst:
+        fica = str(u["id"]) in manter
+        lin.append(Bt(f"{'✅ fica' if fica else '⚪ desliga'} · {u['nome'][:18]}",
+                      callback_data=f"ach|mt|{k}|{u['id']}"))
+        if len(lin) == 2:
+            linhas.append(lin)
+            lin = []
+    if lin:
+        linhas.append(lin)
+    linhas.append([Bt("⬅️ Pronto", callback_data=f"ach|mv|{k}")])
+    return Kb(linhas)
+
+
+def _lst_item(ac, it):
+    return [u for u in ac["unidades"] if _bate(u["nome"], it["filtro"]) and bool(u.get("ligado")) != it["ligar"]]
 
 
 async def horarios_tick(bot, ac, est):
@@ -539,11 +619,7 @@ async def horarios_tick(bot, ac, est):
             if not lst:
                 it["feito"] = True
                 continue
-            txt = (f"<b>Ar-condicionado vai desligar às {prazo:%H:%M}</b> ⏰\n"
-                   f"{len(lst)} aparelho(s) ligado(s) ({B.esc(quem)}): "
-                   + ", ".join(B.esc(u["nome"]) for u in lst[:15])
-                   + f"\n\nAinda precisa? Toque em <b>Adiar {ADIAR_MIN()} min</b>.")
-            m = await avisar(bot, txt, reply_markup=kb_aviso(k))
+            m = await avisar(bot, texto_aviso(it, lst), reply_markup=kb_aviso(k))
             it["msg"] = m.message_id if m else None
             continue
         if hj < prazo:
@@ -555,13 +631,19 @@ async def horarios_tick(bot, ac, est):
                 await bot.edit_message_reply_markup(chat, it["msg"], reply_markup=None)
             except Exception:
                 pass
+        mantidos = [u for u in lst if str(u["id"]) in set(it.get("manter") or [])]
+        lst = [u for u in lst if str(u["id"]) not in set(it.get("manter") or [])]
         if not lst:
             if ligar:
                 await avisar(bot, f"{h['hora']}: nada a ligar ({B.esc(quem)} já ligados).")
+            elif mantidos:
+                await avisar(bot, f"{prazo:%H:%M}: nada desligado, os ligados foram mantidos: "
+                                  + ", ".join(B.esc(u["nome"]) for u in mantidos))
             continue
         texto = (f"⏰ <b>{'Ligamento' if ligar else 'Desligamento'} automático das {prazo:%H:%M}</b>: "
                  f"{'ligando' if ligar else 'desligando'} {len(lst)} aparelho(s) ({B.esc(quem)}).\n"
-                 + ", ".join(B.esc(u["nome"]) for u in lst[:15]))
+                 + ", ".join(B.esc(u["nome"]) for u in lst[:15])
+                 + (f"\nMantidos ligados: " + ", ".join(B.esc(u["nome"]) for u in mantidos) if mantidos else ""))
         m = await avisar(bot, texto)
         chat, top = destino()
         await pedir(bot, ligar, lst, f"horario:{h['hora']}", chat, m.message_id if m else None, texto,
@@ -569,7 +651,7 @@ async def horarios_tick(bot, ac, est):
     est["agenda"] = ag
 
 
-async def botao_aviso(update, context, acao, k):
+async def botao_aviso(update, context, acao, k, extra=None):
     """Botões do aviso "vai desligar": adiar (qualquer pessoa do grupo) ou desligar já (gestor)."""
     q = update.callback_query
     est = B.ler(_arq("ac_estado.json"), {})
@@ -582,6 +664,25 @@ async def botao_aviso(update, context, acao, k):
             pass
         return
     quem = q.from_user.first_name or "alguém"
+    if acao in ("mm", "mt", "mv"):
+        try:
+            ac = await asyncio.to_thread(retrato)
+        except Exception as e:
+            await q.answer(f"Sem dados do ar: {str(e)[:150]}", show_alert=True)
+            return
+        lst = _lst_item(ac, it)
+        if acao == "mt":
+            m = set(it.get("manter") or [])
+            m ^= {str(extra)}
+            it["manter"] = sorted(m)
+            B.gravar(_arq("ac_estado.json"), est)
+        await q.answer()
+        kb = kb_aviso(k) if acao == "mv" else kb_manter(k, it, lst)
+        try:
+            await q.edit_message_text(B.limpar_texto(texto_aviso(it, lst)), parse_mode=ParseMode.HTML, reply_markup=kb)
+        except Exception:
+            pass
+        return
     if acao == "ad":
         novo = max(datetime.fromisoformat(it["prazo"]), _agora()) + timedelta(minutes=ADIAR_MIN())
         it["prazo"] = novo.isoformat()
@@ -630,6 +731,243 @@ async def cmd_ac_teste_aviso(update: Update, context: ContextTypes.DEFAULT_TYPE)
                              "Não sei para onde mandar: use /configurar_ac dentro do tópico do ar.")
 
 
+# ------------------------------------------------------------------ temperatura: alerta e ajuste
+def regras() -> dict:
+    r = {"limite": 25.0, "ajuste_min": 18.0, "ajuste_para": 24.0}
+    r.update(B.ler(_arq("ac_regras.json"), {}))
+    return r
+
+
+def _ligados(ac):
+    return [u for u in ac["unidades"] if u.get("ligado")]
+
+
+async def temperatura_tick(bot, ac, est):
+    r = regras()
+    hoje = _agora().date().isoformat()
+    # 1) ambiente acima do limite (só aparelhos ligados: desligado esquenta mesmo)
+    quente = est.get("quente") or {}
+    novos, voltou = [], []
+    for u in ac["unidades"]:
+        k, t = str(u["id"]), u.get("temp")
+        if u.get("ligado") and t is not None and t > r["limite"]:
+            if k not in quente:
+                quente[k] = t
+                novos.append(u)
+        elif k in quente and (not u.get("ligado") or (t is not None and t <= r["limite"] - 1)):
+            quente.pop(k)
+            if u.get("ligado"):
+                voltou.append(u)
+    est["quente"] = quente
+    if novos:
+        L = [f"<b>Temperatura acima de {AI._num(r['limite'])}</b> 🌡️", ""]
+        L += [f"• <b>{B.esc(u['nome'])}</b>: ambiente {AI._num(u.get('temp'))} (ajuste {AI._num(u.get('alvo'))}"
+              + (f", erro {AI.erro_txt(u['erro'])}" if str(u.get('erro', '0')) not in ('0', '') else "") + ")"
+              for u in novos]
+        await avisar(bot, "\n".join(L))
+    if voltou:
+        await avisar(bot, f"Temperatura voltou a {AI._num(r['limite'])} ou menos ✅\n"
+                          + ", ".join(B.esc(u["nome"]) for u in voltou))
+    # 2) ajuste muito baixo (ex.: 18°): pergunta se quer subir para 24°
+    perg = est.get("perg_ajuste") or {}
+    if perg.get("dia") != hoje:
+        perg = {"dia": hoje, "ids": [], "grupos": {}}
+    baixos = [u for u in _ligados(ac) if u.get("alvo") is not None and u["alvo"] <= r["ajuste_min"]
+              and str(u["id"]) not in perg["ids"]]
+    if baixos:
+        g = uuid4_curto()
+        perg["grupos"][g] = [str(u["id"]) for u in baixos]
+        perg["ids"] += [str(u["id"]) for u in baixos]
+        para = AI._num(r["ajuste_para"])
+        L = [f"<b>Ar com ajuste em {AI._num(r['ajuste_min'])} ou menos</b> ❄️",
+             f"Quer que eu ajuste para <b>{para}</b>?", ""]
+        L += [f"• {B.esc(u['nome'])}: ajuste {AI._num(u.get('alvo'))}, ambiente {AI._num(u.get('temp'))}" for u in baixos]
+        linhas = [[Bt(f"✅ Ajustar {'todos ' if len(baixos) > 1 else ''}para {para}", callback_data=f"ac|tp|{g}")]]
+        if len(baixos) > 1:
+            lin = []
+            for u in baixos:
+                lin.append(Bt(f"{para} só {u['nome'][:16]}", callback_data=f"ac|tp|{g}.{u['id']}"))
+                if len(lin) == 2:
+                    linhas.append(lin)
+                    lin = []
+            if lin:
+                linhas.append(lin)
+        linhas.append([Bt("Não, deixar assim", callback_data=f"ac|tn|{g}")])
+        await avisar(bot, "\n".join(L), reply_markup=Kb(linhas))
+    est["perg_ajuste"] = perg
+
+
+def uuid4_curto():
+    import uuid
+    return uuid.uuid4().hex[:8]
+
+
+async def botao_ajuste(q, context, acao, ref, ac):
+    est = B.ler(_arq("ac_estado.json"), {})
+    perg = est.get("perg_ajuste") or {}
+    g, _, so = ref.partition(".")
+    ids = (perg.get("grupos") or {}).get(g)
+    if ids is None:
+        await q.answer("Essa pergunta é de outro dia. Use /ac para ajustar.", show_alert=True)
+        return
+    if acao == "tn":
+        await q.answer("Ok, deixei como está.")
+        await q.edit_message_reply_markup(reply_markup=None)
+        return
+    alvo_ids = [so] if so else ids
+    para = regras()["ajuste_para"]
+    lst = [u for u in ac["unidades"] if str(u["id"]) in alvo_ids]
+    if not lst:
+        await q.answer("Aparelho não encontrado.", show_alert=True)
+        return
+    await q.answer("Enviando…")
+    txt = (f"⏳ Ajustando para <b>{AI._num(para)}</b>: " + ", ".join(B.esc(u["nome"]) for u in lst)
+           + ". O resultado aparece aqui em alguns minutos.")
+    if so and len(ids) > 1:  # ajustou só um: mantém a pergunta para os outros e responde à parte
+        m = await q.message.reply_text(B.limpar_texto(txt), parse_mode=ParseMode.HTML)
+        await pedir(context.bot, True, lst, f"ajuste:{q.from_user.id}", m.chat.id, m.message_id, txt,
+                    editar=False, temp=para)
+    else:
+        await pedir(context.bot, True, lst, f"ajuste:{q.from_user.id}", q.message.chat.id,
+                    q.message.message_id, txt, editar=True, temp=para)
+
+
+async def cmd_ac_regras(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/ac_limite 25  ·  /ac_ajuste 18 24"""
+    msg = update.effective_message
+    cmd = (msg.text or "").split()[0].split("@")[0].lower()
+    r = regras()
+    nums = []
+    for a in context.args:
+        try:
+            nums.append(float(a.replace(",", ".").rstrip("°")))
+        except ValueError:
+            pass
+    if nums and not pode_mandar(update.effective_user.id):
+        await msg.reply_text("Só o gestor pode mudar isso.")
+        return
+    if cmd == "/ac_limite" and nums:
+        r["limite"] = nums[0]
+    elif cmd == "/ac_ajuste" and len(nums) >= 2:
+        r["ajuste_min"], r["ajuste_para"] = nums[0], nums[1]
+    elif nums:
+        await msg.reply_text("Use: /ac_limite 25   ou   /ac_ajuste 18 24")
+        return
+    if nums:
+        B.gravar(_arq("ac_regras.json"), r)
+    await msg.reply_text(
+        f"{'✅ Salvo. ' if nums else ''}Regras do ar:\n"
+        f"• Alerta quando um aparelho LIGADO passar de {AI._num(r['limite'])} no ambiente (/ac_limite 25)\n"
+        f"• Pergunta se pode ajustar para {AI._num(r['ajuste_para'])} quando o ajuste estiver em "
+        f"{AI._num(r['ajuste_min'])} ou menos (/ac_ajuste 18 24)")
+
+
+# ------------------------------------------------------------------ conferência (12:30 e 18:30)
+def conferencias() -> list[str]:
+    return B.ler(_arq("ac_conferencias.json"), ["12:30", "18:30"])
+
+
+def evitar() -> list[str]:
+    """Aparelhos que normalmente não deveriam ficar ligados (ex.: WC)."""
+    return B.ler(_arq("ac_evitar.json"), [])
+
+
+def evitar_bate(nome) -> bool:
+    return any(_bate(nome, f) for f in evitar())
+
+
+def texto_conferencia(ac, hora) -> tuple[str, Kb | None]:
+    lig = sorted([u for u in ac["unidades"] if u.get("ligado")],
+                 key=lambda u: (not evitar_bate(u["nome"]), AI.ORDEM.index(AI.area(u["nome"])), u["nome"]))
+    if not lig:
+        return f"<b>Conferência do ar – {hora}</b>\nNenhum aparelho ligado ✅", None
+    ev = [u for u in lig if evitar_bate(u["nome"])]
+    L = [f"<b>Conferência do ar – {hora}</b> 🔎", f"{len(lig)} aparelho(s) ligado(s) agora:"]
+    for u in lig:
+        L.append(f"• {B.esc(u['nome'])} – ambiente {AI._num(u.get('temp'))}, ajuste {AI._num(u.get('alvo'))}"
+                 + (" – <b>não deveria estar ligado</b> ⚠️" if evitar_bate(u["nome"]) else ""))
+    L += ["", "Toque para desligar o que não precisa:"]
+    linhas, lin = [], []
+    for u in lig:
+        lin.append(Bt(f"⚪ Desligar {u['nome'][:18]}", callback_data=f"ac|u|{u['id']}|cf"))
+        if len(lin) == 2:
+            linhas.append(lin)
+            lin = []
+    if lin:
+        linhas.append(lin)
+    if ev:
+        linhas.append([Bt(f"⚠️ Desligar os que não deveriam ({len(ev)})", callback_data="ac|c|0|ev|cf")])
+    linhas.append([Bt(f"⚪ Desligar TODOS ({len(lig)})", callback_data="ac|c|0|all|cf")])
+    linhas.append([Bt("☰ Menu do ar", callback_data="ac|menu")])
+    return "\n".join(L), Kb(linhas)
+
+
+async def conferencias_tick(bot, ac, est):
+    hj = _agora()
+    hoje = hj.date().isoformat()
+    feitas = {k: v for k, v in (est.get("conf_feitas") or {}).items() if k.startswith(hoje)}
+    for hora in conferencias():
+        hh, mm = map(int, hora.split(":"))
+        alvo = hj.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        k = f"{hoje}|{hora}"
+        if k in feitas or not (alvo <= hj < alvo + timedelta(minutes=40)):
+            continue
+        feitas[k] = True
+        txt, kb = texto_conferencia(ac, hora)
+        await avisar(bot, txt, reply_markup=kb)
+    est["conf_feitas"] = feitas
+
+
+async def cmd_ac_conferencia(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/ac_conferencia 12:30 18:30 – horários da lista de aparelhos ligados. Sem horário: manda uma agora."""
+    msg = update.effective_message
+    if not pode_mandar(update.effective_user.id):
+        await msg.reply_text("Só o gestor pode mudar isso.")
+        return
+    import re
+    hs = []
+    for a in context.args:
+        m = re.fullmatch(r"(\d{1,2})[:h](\d{2})", a.lower())
+        if m and int(m[1]) < 24 and int(m[2]) < 60:
+            hs.append(f"{int(m[1]):02d}:{m[2]}")
+    if context.args and B.normalizar(context.args[0]).lower() in ("nenhum", "nenhuma", "desligar"):
+        B.gravar(_arq("ac_conferencias.json"), [])
+        await msg.reply_text("✅ Conferências desligadas.")
+        return
+    if hs:
+        B.gravar(_arq("ac_conferencias.json"), sorted(set(hs)))
+        await msg.reply_text(f"✅ Lista de aparelhos ligados todo dia às {', '.join(sorted(set(hs)))} no tópico do ar.")
+        return
+    try:
+        ac = await asyncio.to_thread(retrato)
+    except Exception as e:
+        await msg.reply_text(f"Sem dados do ar agora: {e}")
+        return
+    txt, kb = texto_conferencia(ac, _agora().strftime("%H:%M"))
+    await msg.reply_text(B.limpar_texto(txt + f"\n\nHorários automáticos: {', '.join(conferencias()) or 'nenhum'}"
+                                        " (mude com /ac_conferencia 12:30 18:30)"),
+                         parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def cmd_ac_evitar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/ac_evitar WC – marca aparelhos que não deveriam ficar ligados (aparecem com ⚠️ na conferência)."""
+    msg = update.effective_message
+    if not context.args:
+        ev = evitar()
+        await msg.reply_text("Aparelhos que não deveriam ficar ligados: " + (", ".join(ev) or "nenhum") +
+                             "\nPara mudar: /ac_evitar WC DIRETORIA   ·   para limpar: /ac_evitar nenhum")
+        return
+    if not pode_mandar(update.effective_user.id):
+        await msg.reply_text("Só o gestor pode mudar isso.")
+        return
+    if B.normalizar(context.args[0]).lower() == "nenhum":
+        B.gravar(_arq("ac_evitar.json"), [])
+        await msg.reply_text("✅ Lista limpa.")
+        return
+    B.gravar(_arq("ac_evitar.json"), [a.strip(",") for a in context.args])
+    await msg.reply_text("✅ Na conferência, estes aparecem como “não deveria estar ligado”: " + " ".join(context.args))
+
+
 async def cmd_configurar_ac(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if update.effective_chat.type == "private":
@@ -649,6 +987,9 @@ def registrar_handlers(app):
     app.add_handler(CommandHandler("ac_horarios", cmd_ac_horario))
     app.add_handler(CommandHandler("configurar_ac", cmd_configurar_ac))
     app.add_handler(CommandHandler(["ac_teste_aviso", "ac_testar_aviso"], cmd_ac_teste_aviso))
+    app.add_handler(CommandHandler(["ac_conferencia", "ac_ligados"], cmd_ac_conferencia))
+    app.add_handler(CommandHandler("ac_evitar", cmd_ac_evitar))
+    app.add_handler(CommandHandler(["ac_limite", "ac_ajuste", "ac_regras"], cmd_ac_regras))
     app.add_handler(CallbackQueryHandler(botao, pattern=r"^ac\|"))
     app.add_handler(CallbackQueryHandler(botao_horario, pattern=r"^ach\|"))
     if app.job_queue:

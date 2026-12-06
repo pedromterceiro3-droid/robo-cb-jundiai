@@ -73,11 +73,15 @@ def _garantir_ramo():
                                      "sha": base.json()["object"]["sha"]}).raise_for_status()
 
 
-def novo_pedido(ligar: bool, unidades: list[dict], origem: str) -> dict:
-    """Grava um pedido (nuvem). unidades: [{"id","nome","lp_oper"}]. Devolve o pedido."""
+def novo_pedido(ligar: bool, unidades: list[dict], origem: str, temp: float | None = None) -> dict:
+    """Grava um pedido (nuvem). unidades: [{"id","nome","lp_oper","lp_alvo"}]. temp = mudar o ajuste
+    (aí "ligar" é ignorado). Devolve o pedido."""
     p = {"id": uuid.uuid4().hex[:12], "ts": datetime.now(timezone.utc).isoformat(), "ligar": bool(ligar),
-         "alvos": [{"id": u["id"], "nome": u["nome"], "lp": u.get("lp_oper")} for u in unidades],
+         "alvos": [{"id": u["id"], "nome": u["nome"], "lp": u.get("lp_oper"), "lp_alvo": u.get("lp_alvo")}
+                   for u in unidades],
          "origem": origem}
+    if temp is not None:
+        p["temp"] = float(temp)
     for tentativa in range(3):
         _garantir_ramo()
         lista, sha = baixar_pedidos()
@@ -151,11 +155,17 @@ def rodada_notebook(guarda: Path) -> dict:
                 feitos[p["id"]] = {"ok": False, "msg": "pedido expirou (o notebook demorou a ver)", "em": out["gerado"]}
                 continue
             try:
-                lps = [(por_id.get(a["id"]) or {}).get("lp_oper") or a.get("lp") for a in p["alvos"]]
-                c.ligar_desligar(lps, p["ligar"])
+                if p.get("temp") is not None:
+                    lps = [(por_id.get(a["id"]) or {}).get("lp_alvo") or a.get("lp_alvo") for a in p["alvos"]]
+                    c.definir(lps, f"{p['temp']:g}")
+                    acao = f"ajuste {p['temp']:g}°"
+                else:
+                    lps = [(por_id.get(a["id"]) or {}).get("lp_oper") or a.get("lp") for a in p["alvos"]]
+                    c.ligar_desligar(lps, p["ligar"])
+                    acao = "ligar" if p["ligar"] else "desligar"
                 feitos[p["id"]] = {"ok": True, "msg": "enviado à central", "em": out["gerado"]}
                 mexeu = True
-                print(f"AC: pedido {p['id']} ({'ligar' if p['ligar'] else 'desligar'} {len(lps)}) enviado")
+                print(f"AC: pedido {p['id']} ({acao} {len(lps)}) enviado")
             except Exception as e:
                 feitos[p["id"]] = {"ok": False, "msg": f"a central recusou: {str(e)[:150]}", "em": out["gerado"]}
         if mexeu:
@@ -165,7 +175,12 @@ def rodada_notebook(guarda: Path) -> dict:
             for p in pedidos:  # confere se ficou como pedido
                 f = feitos.get(p["id"])
                 if f and f.get("ok") and f.get("msg") == "enviado à central":
-                    errados = [a["nome"] for a in p["alvos"] if (por_id.get(a["id"]) or {}).get("ligado") != p["ligar"]]
+                    if p.get("temp") is not None:
+                        errados = [a["nome"] for a in p["alvos"]
+                                   if abs(((por_id.get(a["id"]) or {}).get("alvo") or -99) - p["temp"]) > 0.6]
+                    else:
+                        errados = [a["nome"] for a in p["alvos"]
+                                   if (por_id.get(a["id"]) or {}).get("ligado") != p["ligar"]]
                     f["msg"] = "confirmado na central" if not errados else \
                         "enviado, mas a central ainda não mostra a mudança em: " + ", ".join(errados[:8])
         out["unidades"] = unid
