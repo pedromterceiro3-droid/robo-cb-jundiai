@@ -207,7 +207,8 @@ async def enviar(bot, chat_id, texto, **kw):
     if not chat_id:
         return None
     ultima = None
-    linhas_txt = limpar_texto(texto).split("\n")
+    crus = kw.pop("crus", False)  # True: manda como está (emoji no começo da linha, estilo lista do RH)
+    linhas_txt = (texto if crus else limpar_texto(texto)).split("\n")
     partes, atual = [], ""
     for linha in linhas_txt:
         if atual and len(atual) + len(linha) + 1 > 3900:
@@ -2421,23 +2422,25 @@ def oc_texto_farol() -> tuple[str, InlineKeyboardMarkup | None]:
     novas_ontem = sum(1 for o in dados["itens"].values() if o["criada"][:10] == ontem)
     pend = [o for o in abertas if not o.get("andamento")]
     andam = [o for o in abertas if o.get("andamento")]
-    L = [f"🚦 <b>PENDÊNCIAS DA MANUTENÇÃO</b> (atualizado {agora:%d/%m %H:%M})", ""]
+    L = [f"🚦 <b>PENDÊNCIAS DA MANUTENÇÃO</b> – {agora:%d/%m %H:%M}"]
     if not abertas:
-        L += ["Nenhuma ocorrência em aberto ✅"]
+        L += ["", "✅ Nenhuma ocorrência em aberto"]
     else:
-        L.append(f"Pendentes: <b>{len(pend)}</b> 🔴 · Em andamento: <b>{len(andam)}</b> 🟡")
-    L.append(f"Ontem: {plural(novas_ontem, 'nova')}, {plural(concl_ontem, 'concluída')}")
+        L.append(f"🔴 {len(pend)} pendente(s) · 🟡 {len(andam)} em andamento")
+    L.append(f"📊 Ontem: {plural(novas_ontem, 'nova')}, {plural(concl_ontem, 'concluída')}")
     limite = int(oc_cfg().get("dias_alerta", 7))
-    for titulo, grupo, bola in (("PENDENTES", pend, "🔴"), ("EM ANDAMENTO", andam, "🟡")):
+    for titulo, grupo, bola in (("Pendentes", pend, "🔴"), ("Em andamento", andam, "🟡")):
         if not grupo:
             continue
-        L += ["", f"<b>{titulo}</b>"]
+        L += ["", f"<b>{titulo} ({len(grupo)})</b>"]
         for o in grupo:
             idade, dias = _oc_idade(o, agora)
-            extra = f" · {esc(o['andamento']['por'].split()[0])}" if o.get("andamento") else ""
+            quem = f" – {esc(o['andamento']['por'].split()[0])}" if o.get("andamento") else ""
             atraso = " ⚠️" if dias >= limite else ""
-            # emoji no FIM da linha (no começo o Telegram do usuário junta as linhas)
-            L.append(f"<b>#{o['num']}</b> {esc(_oc_resumo(o, 70))} · <i>{idade}{extra}</i> {bola}{atraso}")
+            # estilo da lista do RH: sinal no começo, uma linha por ocorrência
+            L.append(f"{bola} <b>#{o['num']}</b> {esc(_oc_resumo(o, 55))}{quem} – <i>{idade}</i>{atraso}")
+    if abertas:
+        L += ["", f"⚠️ = aberta há {limite} dias ou mais"]
     if not abertas:
         return "\n".join(L), None
     L += ["", "<i>Toque numa ocorrência para ver a foto e dar baixa.</i>"]
@@ -2468,7 +2471,7 @@ async def oc_atualizar_listas(bot):
     texto, kb = oc_texto_farol()
     for chat, mid, _dia in lst:
         try:
-            await bot.edit_message_text(limpar_texto(texto), chat_id=chat, message_id=mid, parse_mode=ParseMode.HTML,
+            await bot.edit_message_text(texto, chat_id=chat, message_id=mid, parse_mode=ParseMode.HTML,
                                         reply_markup=kb, disable_web_page_preview=True)
         except Exception as e:
             if "not modified" not in str(e).lower():
@@ -2479,7 +2482,7 @@ async def oc_enviar_lista(bot, chat, thread=None):
     if not chat:
         return
     texto, kb = oc_texto_farol()
-    r = await enviar(bot, chat, texto, message_thread_id=thread, **({"reply_markup": kb} if kb else {}))
+    r = await enviar(bot, chat, texto, message_thread_id=thread, crus=True, **({"reply_markup": kb} if kb else {}))
     _oc_guardar_lista(r)
 
 
