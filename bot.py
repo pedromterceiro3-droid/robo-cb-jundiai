@@ -4608,7 +4608,7 @@ async def vigiar_fila(context: ContextTypes.DEFAULT_TYPE):
         if not enviado:
             await tg_enviar(context.bot, texto, destino=fila_destino())
     if grupos == 0 and estado.get("tinha_fila") and tg_cfg().get("avisar_fila_zerada", True):
-        await tg_enviar(context.bot, destino=fila_destino(), texto="<b>Fila de espera zerada: todo mundo sentado</b> ✅\n"
+        await tg_enviar(context.bot, destino=fila_destino(), texto="<b>Fila de espera encerrada, vamos encantar nossos clientes!!!</b> ✨\n"
                                      f"Hoje a fila teve <b>{plural(estado['grupos_dia'], 'grupo')}</b> · "
                                      f"<b>{plural(estado['pessoas_dia'], 'pessoa')}</b>")
     estado["tinha_fila"] = grupos > 0
@@ -4646,7 +4646,12 @@ def texto_novos_grupos(entraram, grupos, pessoas, recorde=False, grupos_dia=0, p
     import random
     n = len(entraram)
     cresceu = grupos > 1 and anterior is not None and grupos > anterior
-    titulo = random.choice(_TITULOS_FILA if cresceu else _TITULOS_FILA_NEUTRO)
+    if cresceu:
+        titulo = random.choice(_TITULOS_FILA)
+    elif anterior is not None and grupos < anterior:  # a fila está descendo
+        titulo = "Fila andando: vamos girar mesa, turma! 🔄"
+    else:
+        titulo = random.choice(_TITULOS_FILA_NEUTRO)
     L = [f"<b>{titulo}</b>", ""]
     for qtd, nome, pos in entraram:
         L.append(f"• <b>{esc(nome) if nome else 'Sem nome'}</b> · {plural(qtd, 'pessoa')}"
