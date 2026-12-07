@@ -4593,7 +4593,8 @@ async def vigiar_fila(context: ContextTypes.DEFAULT_TYPE):
     if entraram:  # todos os que entraram desde a última olhada: UMA mensagem só
         recorde = grupos > estado.get("pico", 0) and grupos >= int(tg_cfg().get("recorde_minimo", 5))
         texto = texto_novos_grupos(entraram, grupos, pessoas, recorde, estado["grupos_dia"], estado["pessoas_dia"],
-                                   anterior=estado.get("grupos_ult"))
+                                   anterior=_fila_anterior(estado))
+        estado["grupos_alerta"] = grupos
         enviado = False
         if tg_cfg().get("alerta_com_imagem", True):
             try:  # imagem no layout da Tagme, com o texto curto de legenda
@@ -4612,6 +4613,8 @@ async def vigiar_fila(context: ContextTypes.DEFAULT_TYPE):
                                      f"<b>{plural(estado['pessoas_dia'], 'pessoa')}</b>")
     estado["tinha_fila"] = grupos > 0
     estado["grupos_ult"] = grupos  # tamanho da fila nesta olhada (para dizer se cresceu na próxima)
+    if grupos == 0:
+        estado["grupos_alerta"] = 0
     estado["pico"] = max(estado.get("pico", 0), grupos)
     estado["vistos"] = list(vistos)[-500:]
     estado["resumo_dia"] = {"dia": d, "grupos": estado["grupos_dia"], "pessoas": estado["pessoas_dia"],
@@ -4627,6 +4630,13 @@ _TITULOS_FILA_NEUTRO = [  # entrou gente, mas a fila andou (está igual ou menor
     "Novo cliente na fila de espera 🎉",
     "Tem cliente esperando mesa 🎉",
 ]
+
+
+def _fila_anterior(estado):
+    """Base para dizer "crescendo": o MAIOR entre a fila do último alerta e a da olhada anterior.
+    Ex.: último alerta com 6 grupos, saíram 2 (ficou 4) e entrou 1 (5) -> NÃO está crescendo (5 < 6)."""
+    vals = [v for v in (estado.get("grupos_alerta"), estado.get("grupos_ult")) if v is not None]
+    return max(vals) if vals else None
 
 
 def texto_novos_grupos(entraram, grupos, pessoas, recorde=False, grupos_dia=0, pessoas_dia=0,
