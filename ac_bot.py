@@ -63,6 +63,18 @@ def pode_mandar(uid) -> bool:
     return str(uid) in ok
 
 
+def pode_operar(uid, chat_id) -> bool:
+    """Ligar/desligar/ajustar: qualquer pessoa dos grupos do robô (no privado, só o gestor/autorizados).
+    Configurações (horários, regras) continuam só com o gestor (pode_mandar)."""
+    if pode_mandar(uid):
+        return True
+    if (B.CFG.get("ac_smart") or {}).get("so_gestor"):
+        return False
+    grupos = {str(B.CFG.get(k)) for k in ("ac_grupo_chat_id", "grupo_chat_id", "tagme_grupo_chat_id",
+                                          "fila_grupo_chat_id") if B.CFG.get(k)}
+    return str(chat_id) in grupos
+
+
 def destino():
     if B.CFG.get("ac_grupo_chat_id"):
         return B.CFG["ac_grupo_chat_id"], (B.CFG.get("ac_topico_id") or None)
@@ -246,8 +258,8 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.message.reply_photo(io.BytesIO(png), caption=legenda(ac), parse_mode=ParseMode.HTML,
                                     reply_markup=kb_principal())
         return
-    if not pode_mandar(q.from_user.id):
-        await q.answer("Só o gestor pode ligar/desligar o ar pelo robô.", show_alert=True)
+    if not pode_operar(q.from_user.id, q.message.chat.id):
+        await q.answer("Ligar/desligar o ar só pelo grupo do robô (no privado, só o gestor).", show_alert=True)
         return
     if acao in ("tp", "tn"):  # pergunta "ajustar para 24°?"
         await botao_ajuste(q, context, acao, partes[2], ac)
@@ -312,7 +324,7 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         await q.answer("Enviando…")
         txt = (f"⏳ Pedido para <b>{'ligar' if ligar else 'desligar'}</b> {B.esc(nome_alvo(quem, ac))}"
-               f" ({len(lst)} aparelho(s)) enviado ao notebook da loja. O resultado aparece aqui em alguns minutos.")
+               f" ({len(lst)} aparelho(s)), pedido por {B.esc(getattr(q.from_user, 'first_name', None) or 'alguém')}, enviado ao notebook da loja. O resultado aparece aqui em alguns minutos.")
         await pedir(context.bot, ligar, lst, f"telegram:{q.from_user.id}", q.message.chat.id,
                     q.message.message_id, txt, editar=True)
 
@@ -701,8 +713,8 @@ async def botao_aviso(update, context, acao, k, extra=None):
                            f"Adiado por {B.esc(quem)}. Aviso de novo {AVISO_MIN()} min antes."),
             parse_mode=ParseMode.HTML)
     else:
-        if not pode_mandar(q.from_user.id):
-            await q.answer("Só o gestor pode antecipar o desligamento. Para manter ligado, use Adiar.",
+        if not pode_operar(q.from_user.id, q.message.chat.id):
+            await q.answer("Só pessoas do grupo podem antecipar o desligamento.",
                            show_alert=True)
             return
         it["prazo"] = _agora().isoformat()
@@ -827,7 +839,8 @@ async def botao_ajuste(q, context, acao, ref, ac):
         await q.answer("Aparelho não encontrado.", show_alert=True)
         return
     await q.answer("Enviando…")
-    txt = (f"⏳ Ajustando para <b>{AI._num(para)}</b>: " + ", ".join(B.esc(u["nome"]) for u in lst)
+    txt = (f"⏳ Ajustando para <b>{AI._num(para)}</b> (pedido por {B.esc(getattr(q.from_user, 'first_name', None) or 'alguém')}): "
+           + ", ".join(B.esc(u["nome"]) for u in lst)
            + ". O resultado aparece aqui em alguns minutos.")
     if so and len(ids) > 1:  # ajustou só um: mantém a pergunta para os outros e responde à parte
         m = await q.message.reply_text(B.limpar_texto(txt), parse_mode=ParseMode.HTML)

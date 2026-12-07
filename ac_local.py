@@ -60,7 +60,23 @@ def baixar_pedidos() -> tuple[list[dict], str | None]:
         return [], None
     r.raise_for_status()
     j = r.json()
-    return decifrar_pedidos(base64.b64decode(j["content"])).get("pedidos", []), j.get("sha")
+    sha = j.get("sha")
+    bruto = base64.b64decode(j.get("content") or "")
+    if not bruto.startswith(b"PED1"):
+        # às vezes a API não manda o conteúdo junto: pede o arquivo "cru"
+        r2 = _api("GET", f"/contents/{ARQ_PED}", params={"ref": RAMO_PED},
+                  headers={"Accept": "application/vnd.github.raw"})
+        if r2.status_code == 200:
+            bruto = r2.content
+    if not bruto.startswith(b"PED1"):
+        raise RuntimeError(f"arquivo de pedidos inválido (tamanho {len(bruto)}, "
+                           f"encoding {j.get('encoding')}, início {bruto[:6]!r})")
+    return decifrar_pedidos(bruto).get("pedidos", []), sha
+
+
+def _sha_pedidos() -> str | None:
+    r = _api("GET", f"/contents/{ARQ_PED}", params={"ref": RAMO_PED})
+    return r.json().get("sha") if r.status_code == 200 else None
 
 
 def _garantir_ramo():
@@ -84,7 +100,12 @@ def novo_pedido(ligar: bool, unidades: list[dict], origem: str, temp: float | No
         p["temp"] = float(temp)
     for tentativa in range(3):
         _garantir_ramo()
-        lista, sha = baixar_pedidos()
+        try:
+            lista, sha = baixar_pedidos()
+        except Exception as e:
+            # arquivo estragado/ilegível: os pedidos antigos já passaram da validade; começa um arquivo novo
+            print(f"AC: pedidos ilegíveis ({e}); recomeçando o arquivo")
+            lista, sha = [], _sha_pedidos()
         agora = time.time()
         lista = [x for x in lista if agora - datetime.fromisoformat(x["ts"]).timestamp() < 3600][-30:]
         lista.append(p)
@@ -102,6 +123,19 @@ def novo_pedido(ligar: bool, unidades: list[dict], origem: str, temp: float | No
 
 
 # ------------------------------------------------------------------ notebook
+def _diario(txt: str):
+    """Últimas ~300 linhas do que o ar fez, em Downloads\\robo_diagnostico\\ar_diario.txt (sem senhas)."""
+    try:
+        d = Path(os.path.expanduser("~")) / "Downloads" / "robo_diagnostico"
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / "ar_diario.txt"
+        linhas = f.read_text(encoding="utf-8").splitlines()[-300:] if f.exists() else []
+        linhas.append(f"{datetime.now().strftime('%d/%m %H:%M:%S')}  {txt}")
+        f.write_text("\n".join(linhas) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
 def rodada_notebook(guarda: Path) -> dict:
     """Executa os pedidos novos e lê a central. Devolve a parte "ac" do retrato."""
     import acsmart
@@ -120,6 +154,10 @@ def rodada_notebook(guarda: Path) -> dict:
     except Exception as e:
         pedidos = []
         print(f"AC: não li os pedidos: {e}")
+        _diario(f"não li os pedidos: {str(e)[:200]}")
+    novos = [p["id"] for p in pedidos if p["id"] not in feitos]
+    if novos:
+        _diario(f"pedidos novos: {', '.join(novos)}")
     # login recusado: espera 30 min antes de tentar de novo (tentar a cada minuto pode BLOQUEAR o usuário
     # na central). Se os segredos mudarem, tenta na hora.
     import hashlib
@@ -140,6 +178,7 @@ def rodada_notebook(guarda: Path) -> dict:
         try:
             c.entrar()
         except RuntimeError as e:
+            _diario(f"login falhou: {str(e)[:200]}")
             if "recusou o login" in str(e):
                 arq_bloq.write_text(json.dumps({"marca": marca, "em": time.time(), "msg": str(e)}), encoding="utf-8")
             raise
@@ -186,8 +225,12 @@ def rodada_notebook(guarda: Path) -> dict:
         out["unidades"] = unid
     except Exception as e:
         out["erro"] = f"não consegui ler a central: {str(e)[:200]}"
+        _diario(f"ERRO {out['erro']}")
     finally:
         c.sair()
+    for k, v in feitos.items():
+        if v.get("em") == out["gerado"]:
+            _diario(f"pedido {k}: {v.get('msg')}")
     # guarda só os últimos 2 dias de pedidos feitos
     corte = time.time() - 2 * 86400
     feitos = {k: v for k, v in feitos.items() if datetime.fromisoformat(v["em"]).timestamp() > corte}
