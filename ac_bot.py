@@ -133,7 +133,7 @@ async def cmd_ac(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def _volta_cb(volta: str) -> str:
     """'m' = lista geral; 'ar.2' = aparelhos da área 2; 'cf' = veio da conferência (só fecha)."""
-    if volta == "cf":
+    if volta in ("cf", "pn"):
         return "ac|x"
     return "ac|ar|" + volta.split(".")[1] if volta.startswith("ar.") else "ac|m"
 
@@ -238,6 +238,19 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             await q.edit_message_text(B.limpar_texto(texto), parse_mode=ParseMode.HTML, reply_markup=kb)
 
+    if acao == "pnr":
+        est = B.ler(_arq("ac_estado.json"), {})
+        if est.get("painel") and est["painel"].get("msg") == q.message.message_id:
+            await painel_tick(context.bot, ac, est, forcar=True)
+            B.gravar(_arq("ac_estado.json"), est)
+        else:
+            txt, kb, _ = painel(ac)
+            try:
+                await q.edit_message_text(B.limpar_texto(txt), parse_mode=ParseMode.HTML, reply_markup=kb)
+            except Exception:
+                pass
+        await q.answer("Atualizado")
+        return
     if acao == "menu":
         await q.answer()
         await tela(legenda(ac) + "\n\nO que você quer fazer?", kb_menu())
@@ -268,7 +281,7 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     async def mostrar(texto, kb):
         # a partir da imagem ou da conferência: manda um menu novo; dentro de um menu: troca o próprio menu
-        if q.message.photo or volta_pedida == "cf":
+        if q.message.photo or volta_pedida in ("cf", "pn"):
             await q.message.reply_text(B.limpar_texto(texto), parse_mode=ParseMode.HTML, reply_markup=kb)
         else:
             await q.edit_message_text(B.limpar_texto(texto), parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -284,7 +297,11 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif acao == "ar":
         i = int(partes[2])
         await q.answer()
-        await mostrar(f"<b>{AI.ORDEM[i]}</b>\n{LEG}", kb_unidades(ac, i))
+        if len(partes) > 3 and partes[3] == "pn":  # veio do painel fixado: não mexe no painel, abre embaixo
+            await q.message.reply_text(B.limpar_texto(f"<b>{AI.ORDEM[i]}</b>\n{LEG}"), parse_mode=ParseMode.HTML,
+                                       reply_markup=kb_unidades(ac, i))
+        else:
+            await mostrar(f"<b>{AI.ORDEM[i]}</b>\n{LEG}", kb_unidades(ac, i))
     elif acao == "u":
         x = next((x for x in ac["unidades"] if str(x["id"]) == partes[2]), None)
         volta = partes[3] if len(partes) > 3 else "m"
@@ -300,7 +317,7 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             + (f"\nCom erro: {AI.erro_txt(x['erro'])}" if erro else "")
             + f"\n\n{'Ligar' if ligar else 'Desligar'} só este aparelho?",
             Kb([[Bt(f"✅ Sim, {'ligar' if ligar else 'desligar'}", callback_data=f"ac|s|{int(ligar)}|{x['id']}"),
-                 Bt("Cancelar" if volta == "cf" else "⬅️ Voltar", callback_data=_volta_cb(volta))]]))
+                 Bt("Cancelar" if volta in ("cf", "pn") else "⬅️ Voltar", callback_data=_volta_cb(volta))]]))
     elif acao == "c":
         ligar, quem = partes[2] == "1", partes[3]
         volta = partes[4] if len(partes) > 4 else "m"
@@ -315,7 +332,7 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"\n{B.esc(nomes)}",
             Kb([[Bt(f"✅ Sim, {'ligar' if ligar else 'desligar'} {len(lst)}",
                     callback_data=f"ac|s|{partes[2]}|{quem}"),
-                 Bt("Cancelar" if volta == "cf" else "⬅️ Voltar", callback_data=_volta_cb(volta))]]))
+                 Bt("Cancelar" if volta in ("cf", "pn") else "⬅️ Voltar", callback_data=_volta_cb(volta))]]))
     elif acao == "s":
         ligar, quem = partes[2] == "1", partes[3]
         lst = alvos(ac, ligar, quem)
@@ -558,6 +575,7 @@ async def vigiar(context: ContextTypes.DEFAULT_TYPE):
     await horarios_tick(bot, ac, est)
     await conferencias_tick(bot, ac, est)
     await temperatura_tick(bot, ac, est)
+    await painel_tick(bot, ac, est)
     B.gravar(_arq("ac_estado.json"), est)
 
 
@@ -881,6 +899,82 @@ async def cmd_ac_regras(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"{AI._num(r['ajuste_min'])} ou menos (/ac_ajuste 18 24)")
 
 
+# ------------------------------------------------------------------ painel fixo (botões de todos os aparelhos)
+def painel(ac) -> tuple[str, Kb, str]:
+    """(texto, botões, assinatura). A assinatura muda quando algum aparelho liga/desliga/entra em erro."""
+    u = ac["unidades"]
+    lig = sum(1 for x in u if x.get("ligado"))
+    err = sum(1 for x in u if str(x.get("erro", "0")) not in ("0", ""))
+    hora = _agora().strftime("%d/%m %H:%M")
+    txt = (f"<b>Painel do ar-condicionado</b>\n"
+           f"{lig} ligado(s) · {len(u) - lig} desligado(s)" + (f" · {err} com erro" if err else "")
+           + f"\nAtualizado {hora}\n\nToque no aparelho para ligar ou desligar.\n"
+           "Legenda: 🟢 ligado · ⚪ desligado · 🔴 com erro")
+    linhas = []
+    for i, a in enumerate(AI.ORDEM):
+        lst = sorted([x for x in u if AI.area(x["nome"]) == a], key=lambda x: x["nome"])
+        if not lst:
+            continue
+        on = sum(1 for x in lst if x.get("ligado"))
+        linhas.append([Bt(f"▸ {a} ({on}/{len(lst)} ligados)", callback_data=f"ac|ar|{i}|pn")])
+        lin = []
+        for x in lst:
+            lin.append(Bt(f"{_ico(x)} {x['nome'][:14]}", callback_data=f"ac|u|{x['id']}|pn"))
+            if len(lin) == 3:
+                linhas.append(lin)
+                lin = []
+        if lin:
+            linhas.append(lin)
+    linhas.append([Bt("🔄 Atualizar", callback_data="ac|pnr"), Bt("☰ Menu do ar", callback_data="ac|menu")])
+    assin = "|".join(f"{x['id']}:{int(bool(x.get('ligado')))}:{x.get('erro', '0')}" for x in sorted(u, key=lambda x: x["id"]))
+    return txt, Kb(linhas), assin
+
+
+async def painel_tick(bot, ac, est, forcar=False):
+    pn = est.get("painel")
+    if not pn:
+        return
+    txt, kb, assin = painel(ac)
+    velho = time.time() - pn.get("em", 0) > 15 * 60
+    if not forcar and assin == pn.get("assin") and not velho:
+        return
+    try:
+        await bot.edit_message_text(B.limpar_texto(txt), pn["chat"], pn["msg"], parse_mode=ParseMode.HTML,
+                                    reply_markup=kb)
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            if "not found" in str(e).lower() or "can't be edited" in str(e).lower():
+                est["painel"] = None  # apagaram o painel
+                return
+            B.log.warning("AC: não atualizei o painel: %s", e)
+    pn.update(assin=assin, em=time.time())
+
+
+async def cmd_ac_painel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Cria o painel no tópico/conversa onde o comando foi mandado (e tenta fixar)."""
+    msg = update.effective_message
+    if not pode_mandar(update.effective_user.id):
+        await msg.reply_text("Só o gestor pode criar o painel.")
+        return
+    try:
+        ac = await asyncio.to_thread(retrato)
+    except Exception as e:
+        await msg.reply_text(f"Sem dados do ar agora: {e}")
+        return
+    txt, kb, assin = painel(ac)
+    m = await context.bot.send_message(update.effective_chat.id, B.limpar_texto(txt), parse_mode=ParseMode.HTML,
+                                       reply_markup=kb,
+                                       **({"message_thread_id": msg.message_thread_id} if msg.is_topic_message else {}))
+    est = B.ler(_arq("ac_estado.json"), {})
+    est["painel"] = {"chat": m.chat.id, "msg": m.message_id, "assin": assin, "em": time.time()}
+    B.gravar(_arq("ac_estado.json"), est)
+    try:
+        await context.bot.pin_chat_message(m.chat.id, m.message_id, disable_notification=True)
+    except Exception:
+        await msg.reply_text("Painel criado. Não consegui fixar sozinho (o robô precisa ser administrador com "
+                             "permissão de fixar). Fixe manualmente: toque e segure no painel → Fixar.")
+
+
 # ------------------------------------------------------------------ conferência (12:30 e 18:30)
 def conferencias() -> list[str]:
     return B.ler(_arq("ac_conferencias.json"), ["12:30", "18:30"])
@@ -1008,6 +1102,7 @@ def registrar_handlers(app):
     app.add_handler(CommandHandler(["ac_teste_aviso", "ac_testar_aviso"], cmd_ac_teste_aviso))
     app.add_handler(CommandHandler(["ac_conferencia", "ac_ligados"], cmd_ac_conferencia))
     app.add_handler(CommandHandler("ac_evitar", cmd_ac_evitar))
+    app.add_handler(CommandHandler("ac_painel", cmd_ac_painel))
     app.add_handler(CommandHandler(["ac_limite", "ac_ajuste", "ac_regras"], cmd_ac_regras))
     app.add_handler(CallbackQueryHandler(botao, pattern=r"^ac\|"))
     app.add_handler(CallbackQueryHandler(botao_horario, pattern=r"^ach\|"))
