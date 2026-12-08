@@ -22,7 +22,7 @@ import httpx
 
 RAMO_PED = "pedidos"
 ARQ_PED = "pedidos.enc"
-VALIDADE_PEDIDO_MIN = 10
+VALIDADE_PEDIDO_MIN = 15
 
 
 def _repo() -> str:
@@ -51,6 +51,45 @@ def decifrar_pedidos(b: bytes) -> dict:
     if not b.startswith(b"PED1"):
         raise RuntimeError("arquivo de pedidos inválido")
     return json.loads(AESGCM(_chave()).decrypt(b[4:16], b[16:], b"ped1").decode("utf-8"))
+
+
+def _url_git(tok):
+    return f"https://x-access-token:{tok}@github.com/{_repo()}.git"
+
+
+def _pedidos_via_git() -> list[dict]:
+    """Notebook: lê o arquivo de pedidos com o próprio git (a API do GitHub às vezes devolveu o arquivo
+    estragado no notebook da loja)."""
+    import subprocess
+    import tempfile
+    tok = os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
+    if not tok:
+        raise RuntimeError("sem GITHUB_TOKEN")
+    pasta = Path(tempfile.gettempdir()) / "robo_pedidos_git"
+    if not (pasta / "HEAD").exists():
+        pasta.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q", "--bare", str(pasta)], check=True, capture_output=True)
+    url = _url_git(tok)
+    r = subprocess.run(["git", "-C", str(pasta), "fetch", "-q", "--depth", "1", url, RAMO_PED],
+                       capture_output=True, timeout=60)
+    if r.returncode != 0:
+        erro = r.stderr.decode("utf-8", "replace")
+        if "couldn't find remote ref" in erro:
+            return []
+        erro = erro.replace(tok, "***")
+        raise RuntimeError(f"git fetch falhou: {erro[:200]}")
+    r = subprocess.run(["git", "-C", str(pasta), "show", f"FETCH_HEAD:{ARQ_PED}"], capture_output=True, timeout=30)
+    if r.returncode != 0:
+        return []
+    return decifrar_pedidos(r.stdout).get("pedidos", [])
+
+
+def ler_pedidos_notebook() -> list[dict]:
+    try:
+        return _pedidos_via_git()
+    except Exception as e:
+        _diario(f"git: {str(e)[:150]} — tentando pela API")
+        return baixar_pedidos()[0]
 
 
 def baixar_pedidos() -> tuple[list[dict], str | None]:
@@ -150,7 +189,7 @@ def rodada_notebook(guarda: Path) -> dict:
         out["feitos"] = feitos
         return out
     try:
-        pedidos, _ = baixar_pedidos()
+        pedidos = ler_pedidos_notebook()
     except Exception as e:
         pedidos = []
         print(f"AC: não li os pedidos: {e}")

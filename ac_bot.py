@@ -71,7 +71,7 @@ def pode_operar(uid, chat_id) -> bool:
     if (B.CFG.get("ac_smart") or {}).get("so_gestor"):
         return False
     grupos = {str(B.CFG.get(k)) for k in ("ac_grupo_chat_id", "grupo_chat_id", "tagme_grupo_chat_id",
-                                          "fila_grupo_chat_id") if B.CFG.get(k)}
+                                          "fila_grupo_chat_id", "ac_ger_chat_id") if B.CFG.get(k)}
     return str(chat_id) in grupos
 
 
@@ -81,8 +81,15 @@ def destino():
     return B.CFG.get("gestor_chat_id"), None
 
 
-async def avisar(bot, texto, **kw):
-    chat, top = destino()
+def destino_gerencia():
+    """Grupo da gerência (/configurar_gerencia). Sem ele, vai para o tópico do ar."""
+    if B.CFG.get("ac_ger_chat_id"):
+        return B.CFG["ac_ger_chat_id"], (B.CFG.get("ac_ger_topico_id") or None)
+    return destino()
+
+
+async def avisar(bot, texto, para=None, **kw):
+    chat, top = para or destino()
     if not chat:
         return None
     return await bot.send_message(chat, B.limpar_texto(texto), parse_mode=ParseMode.HTML,
@@ -190,6 +197,9 @@ def alvos(ac, ligar: bool, quem: str) -> list[dict]:
         sel = u
     elif quem == "ev":
         sel = [x for x in u if evitar_bate(x["nome"])]
+    elif quem.startswith("g"):  # todos de um alerta da gerência
+        r = next((r for r in alertas_ger() if r["id"] == quem[1:]), None)
+        sel = [x for x in u if r and _bate(x["nome"], r["filtro"])]
     elif quem.startswith("a"):
         a = AI.ORDEM[int(quem[1:])]
         sel = [x for x in u if AI.area(x["nome"]) == a]
@@ -203,6 +213,9 @@ def nome_alvo(quem: str, ac) -> str:
         return "todos os aparelhos"
     if quem == "ev":
         return "os que não deveriam estar ligados"
+    if quem.startswith("g"):
+        r = next((r for r in alertas_ger() if r["id"] == quem[1:]), None)
+        return r["filtro"] if r else "aparelhos"
     if quem.startswith("a"):
         return AI.ORDEM[int(quem[1:])]
     x = next((x for x in ac["unidades"] if str(x["id"]) == quem), None)
@@ -340,13 +353,15 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.answer("Já está assim, nada a fazer.", show_alert=True)
             return
         await q.answer("Enviando…")
+        if ligar:
+            liberar_no_bloqueio([x["id"] for x in lst])
         txt = (f"⏳ Pedido para <b>{'ligar' if ligar else 'desligar'}</b> {B.esc(nome_alvo(quem, ac))}"
                f" ({len(lst)} aparelho(s)), pedido por {B.esc(getattr(q.from_user, 'first_name', None) or 'alguém')}, enviado ao notebook da loja. O resultado aparece aqui em alguns minutos.")
         await pedir(context.bot, ligar, lst, f"telegram:{q.from_user.id}", q.message.chat.id,
                     q.message.message_id, txt, editar=True)
 
 
-async def pedir(bot, ligar, lst, origem, chat, msg_id, texto, editar, temp=None):
+async def pedir(bot, ligar, lst, origem, chat, msg_id, texto, editar, temp=None, acompanhar=True):
     import ac_local
     try:
         p = await asyncio.to_thread(ac_local.novo_pedido, ligar, lst, origem, temp)
@@ -359,6 +374,8 @@ async def pedir(bot, ligar, lst, origem, chat, msg_id, texto, editar, temp=None)
         return
     if editar:
         await bot.edit_message_text(B.limpar_texto(texto), chat, msg_id, parse_mode=ParseMode.HTML)
+    if not acompanhar:
+        return
     pend = B.ler(_arq("ac_pendentes.json"), {})
     pend[p["id"]] = {"chat": chat, "msg": msg_id, "texto": texto, "ts": time.time(), "ligar": ligar,
                      "nomes": [x["nome"] for x in lst]}
@@ -468,6 +485,9 @@ async def cmd_ac_horario(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def botao_horario(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     partes = q.data.split("|")
+    if partes[1] == "bl":
+        await botao_liberar(q, partes[2], partes[3])
+        return
     if partes[1] == "tst":
         await q.answer("Isso é só um TESTE: nada foi adiado nem desligado. No aviso de verdade, este botão "
                        "funciona.", show_alert=True)
@@ -575,6 +595,8 @@ async def vigiar(context: ContextTypes.DEFAULT_TYPE):
     await horarios_tick(bot, ac, est)
     await conferencias_tick(bot, ac, est)
     await temperatura_tick(bot, ac, est)
+    await bloqueio_tick(bot, ac, est)
+    await alertas_tick(bot, ac, est)
     await painel_tick(bot, ac, est)
     B.gravar(_arq("ac_estado.json"), est)
 
@@ -769,9 +791,21 @@ async def cmd_ac_teste_aviso(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 # ------------------------------------------------------------------ temperatura: alerta e ajuste
 def regras() -> dict:
-    r = {"limite": 25.0, "ajuste_min": 18.0, "ajuste_para": 24.0}
+    r = {"limite": 25.0, "ajuste_min": 18.0, "ajuste_para": 24.0,
+         # salas que podem ficar em 18° (pedido do Pedro, 08/12): não entram na pergunta do ajuste
+         "ajuste_excecoes": ["DIRETORIA DE COMPRAS", "DELIVERY", "GERÊNCIA", "CAIXA", "PORCIONAMENTO"]}
     r.update(B.ler(_arq("ac_regras.json"), {}))
     return r
+
+
+def _nome_bate_frase(nome: str, frases) -> bool:
+    """Compara pela FRASE inteira (ex.: "DIRETORIA DE COMPRAS" não pega a "DIRETORIA")."""
+    n = " ".join(B.normalizar(nome).upper().split())
+    for f in frases or []:
+        f = " ".join(B.normalizar(f).upper().split())
+        if f and (n == f or n.startswith(f + " ") or n.startswith(f + "-") or (" " in f and f in n)):
+            return True
+    return False
 
 
 def _ligados(ac):
@@ -809,7 +843,7 @@ async def temperatura_tick(bot, ac, est):
     if perg.get("dia") != hoje:
         perg = {"dia": hoje, "ids": [], "grupos": {}}
     baixos = [u for u in _ligados(ac) if u.get("alvo") is not None and u["alvo"] <= r["ajuste_min"]
-              and str(u["id"]) not in perg["ids"]]
+              and str(u["id"]) not in perg["ids"] and not _nome_bate_frase(u["nome"], r.get("ajuste_excecoes"))]
     if baixos:
         g = uuid4_curto()
         perg["grupos"][g] = [str(u["id"]) for u in baixos]
@@ -897,6 +931,192 @@ async def cmd_ac_regras(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• Alerta quando um aparelho LIGADO passar de {AI._num(r['limite'])} no ambiente (/ac_limite 25)\n"
         f"• Pergunta se pode ajustar para {AI._num(r['ajuste_para'])} quando o ajuste estiver em "
         f"{AI._num(r['ajuste_min'])} ou menos (/ac_ajuste 18 24)")
+
+
+# ------------------------------------------------------------------ bloqueios (períodos em que o ar fica desligado)
+BLOQ_PADRAO = [  # pedido do Pedro (08/12): salões, recepção, bar e WC
+    {"id": "manha", "inicio": "07:00", "fim": "11:00", "filtro": "JERI CANOA RECEPÇÃO BAR WC", "religar": False},
+    {"id": "tarde", "inicio": "14:00", "fim": "17:30", "filtro": "JERI CANOA RECEPÇÃO BAR WC", "religar": True},
+]
+
+
+def bloqueios() -> list[dict]:
+    return B.ler(_arq("ac_bloqueios.json"), BLOQ_PADRAO)
+
+
+def _bloq_txt(r) -> str:
+    return (f"{r['inicio']}–{r['fim']}: desligados {r['filtro']}"
+            + (" (religa às " + r["fim"] + " os que estavam ligados)" if r.get("religar") else "")
+            + (f" ({dias_txt(r.get('dias'))})" if r.get("dias") else ""))
+
+
+async def bloqueio_tick(bot, ac, est):
+    import hashlib
+    hj = _agora()
+    hoje = hj.date().isoformat()
+    todos = {k: v for k, v in (est.get("bloq") or {}).items() if v.get("dia") == hoje}
+    for r in bloqueios():
+        if r.get("dias") and hj.weekday() not in r["dias"]:
+            continue
+        h1, m1 = map(int, r["inicio"].split(":"))
+        h2, m2 = map(int, r["fim"].split(":"))
+        ini = hj.replace(hour=h1, minute=m1, second=0, microsecond=0)
+        fim = hj.replace(hour=h2, minute=m2, second=0, microsecond=0)
+        k = hashlib.md5(f"{hoje}|{r['id']}".encode()).hexdigest()[:8]
+        st = todos.setdefault(k, {"dia": hoje, "id": r["id"], "ped": {}, "libera": []})
+        bate = [u for u in ac["unidades"] if _bate(u["nome"], r["filtro"])]
+        if ini <= hj < fim:
+            agora_ts = time.time()
+            lig = [u for u in bate if u.get("ligado") and str(u["id"]) not in st["libera"]
+                   and agora_ts - st["ped"].get(str(u["id"]), 0) > 6 * 60]
+            if not st.get("inicio_feito"):
+                st["inicio_feito"] = True
+                if r.get("religar"):
+                    st["religar"] = [str(u["id"]) for u in lig]
+                if not lig:
+                    continue
+                for u in lig:
+                    st["ped"][str(u["id"])] = agora_ts
+                texto = (f"⏸️ <b>Ar desligado das {r['inicio']} às {r['fim']}</b>: desligando {len(lig)} aparelho(s)"
+                         + (f". Voltam a ligar às {r['fim']}." if r.get("religar") else ".") + "\n"
+                         + ", ".join(B.esc(u["nome"]) for u in lig))
+                m = await avisar(bot, texto)
+                chat, _ = destino()
+                await pedir(bot, False, lig, f"bloqueio:{r['id']}", chat, m.message_id if m else None, texto,
+                            editar=False)
+                continue
+            if lig:  # ligaram durante o bloqueio: desliga de novo e avisa (com opção de liberar)
+                for u in lig:
+                    st["ped"][str(u["id"])] = agora_ts
+                texto = (f"<b>Ligaram o ar durante o período desligado ({r['inicio']}–{r['fim']})</b> ⚠️\n"
+                         "Desligando de novo: " + ", ".join(B.esc(u["nome"]) for u in lig))
+                linhas = [[Bt(f"✅ Liberar {u['nome'][:16]} até {r['fim']}", callback_data=f"ach|bl|{k}|{u['id']}")]
+                          for u in lig[:6]]
+                m = await avisar(bot, texto, reply_markup=Kb(linhas))
+                chat, _ = destino()
+                await pedir(bot, False, lig, f"bloqueio:{r['id']}", chat, None, texto, editar=False,
+                            acompanhar=False)  # o próprio vigia confere no minuto seguinte
+        elif hj >= fim and st.get("inicio_feito") and not st.get("fim_feito"):
+            st["fim_feito"] = True
+            if not r.get("religar") or hj >= fim + timedelta(minutes=40):
+                continue
+            ids = set(st.get("religar") or [])
+            lst = [u for u in bate if str(u["id"]) in ids and not u.get("ligado")]
+            if not lst:
+                continue
+            texto = (f"▶️ <b>{r['fim']}: religando o ar</b> que estava ligado às {r['inicio']} ({len(lst)}):\n"
+                     + ", ".join(B.esc(u["nome"]) for u in lst))
+            m = await avisar(bot, texto)
+            chat, _ = destino()
+            await pedir(bot, True, lst, f"bloqueio:{r['id']}", chat, m.message_id if m else None, texto,
+                        editar=False)
+    est["bloq"] = todos
+
+
+async def botao_liberar(q, k, uid):
+    est = B.ler(_arq("ac_estado.json"), {})
+    st = (est.get("bloq") or {}).get(k)
+    if not st:
+        await q.answer("Esse período já terminou.", show_alert=True)
+        return
+    if not pode_operar(q.from_user.id, q.message.chat.id):
+        await q.answer("Só pessoas do grupo podem liberar.", show_alert=True)
+        return
+    if uid not in st["libera"]:
+        st["libera"].append(uid)
+    B.gravar(_arq("ac_estado.json"), est)
+    nome = getattr(q.from_user, "first_name", None) or "alguém"
+    await q.answer("Liberado até o fim do período. Pode ligar de novo.", show_alert=True)
+    try:
+        await q.message.reply_text(f"✅ Aparelho liberado por {nome} até o fim do período. Pode ligar de novo "
+                                   "(pelo controle ou pelo painel).")
+    except Exception:
+        pass
+
+
+def liberar_no_bloqueio(ids):
+    """Quem LIGA pelo robô durante um período desligado libera o aparelho até o fim do período."""
+    est = B.ler(_arq("ac_estado.json"), {})
+    mudou = False
+    for st in (est.get("bloq") or {}).values():
+        if st.get("inicio_feito") and not st.get("fim_feito"):
+            for i in ids:
+                if str(i) not in st["libera"]:
+                    st["libera"].append(str(i))
+                    mudou = True
+    if mudou:
+        B.gravar(_arq("ac_estado.json"), est)
+
+
+async def cmd_ac_bloqueios(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    L = ["<b>Períodos com o ar desligado</b>", ""]
+    L += [f"• {B.esc(_bloq_txt(r))}" for r in bloqueios()] or ["Nenhum."]
+    L += ["", "Se alguém ligar nesse período, o robô desliga de novo e avisa (com botão para liberar).",
+          "Para mudar os horários ou setores, fale com quem configura o robô."]
+    await update.effective_message.reply_text("\n".join(L), parse_mode=ParseMode.HTML)
+
+
+# ------------------------------------------------------------------ alertas para a gerência
+ALERTAS_PADRAO = [  # pedido do Pedro (08/12): seg a qui a loja fecha das 15:30 às 17:30
+    {"id": "fechado", "inicio": "15:30", "fim": "17:30", "dias": [0, 1, 2, 3], "filtro": "JERI CANOA RECEPÇÃO BAR",
+     "motivo": "loja fechada"},
+]
+
+
+def alertas_ger() -> list[dict]:
+    return B.ler(_arq("ac_alertas_ger.json"), ALERTAS_PADRAO)
+
+
+async def alertas_tick(bot, ac, est):
+    """Aparelhos ligados num período em que não deveriam: avisa a gerência (de novo a cada 30 min se continuarem)."""
+    hj = _agora()
+    hoje = hj.date().isoformat()
+    todos = {k: v for k, v in (est.get("alertas_ger") or {}).items() if k.startswith(hoje)}
+    for r in alertas_ger():
+        if r.get("dias") and hj.weekday() not in r["dias"]:
+            continue
+        h1, m1 = map(int, r["inicio"].split(":"))
+        h2, m2 = map(int, r["fim"].split(":"))
+        if not (hj.replace(hour=h1, minute=m1, second=0) <= hj < hj.replace(hour=h2, minute=m2, second=0)):
+            continue
+        k = f"{hoje}|{r['id']}"
+        st = todos.setdefault(k, {})
+        lig = [u for u in ac["unidades"] if u.get("ligado") and _bate(u["nome"], r["filtro"])]
+        novos = [u for u in lig if time.time() - st.get(str(u["id"]), 0) > 30 * 60]
+        if not novos:
+            continue
+        for u in novos:
+            st[str(u["id"])] = time.time()
+        L = [f"<b>Ar-condicionado ligado: {B.esc(r.get('motivo', 'área sem uso'))} ({r['inicio']}–{r['fim']})</b> ⚠️",
+             f"Não precisa ficar ligado. Ligados agora ({len(lig)}):"]
+        L += [f"• {B.esc(u['nome'])} – ambiente {AI._num(u.get('temp'))}" for u in lig]
+        linhas, lin = [], []
+        for u in lig[:12]:
+            lin.append(Bt(f"⚪ Desligar {u['nome'][:16]}", callback_data=f"ac|u|{u['id']}|cf"))
+            if len(lin) == 2:
+                linhas.append(lin)
+                lin = []
+        if lin:
+            linhas.append(lin)
+        if len(lig) > 1:
+            linhas.append([Bt(f"⚪ Desligar todos ({len(lig)})", callback_data=f"ac|c|0|g{r['id']}|cf")])
+        await avisar(bot, "\n".join(L), para=destino_gerencia(), reply_markup=Kb(linhas))
+    est["alertas_ger"] = todos
+
+
+async def cmd_configurar_gerencia(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    if update.effective_chat.type == "private":
+        await msg.reply_text("Envie este comando DENTRO do grupo (ou tópico) da gerência.")
+        return
+    if str(update.effective_user.id) != str(B.CFG.get("gestor_chat_id")):
+        await msg.reply_text("Só o gestor pode configurar.")
+        return
+    topico = msg.message_thread_id if msg.is_topic_message else 0
+    B.salvar_ajuste(ac_ger_chat_id=update.effective_chat.id, ac_ger_topico_id=topico)
+    L = ["✅ Pronto! Os alertas do ar para a gerência vão chegar aqui:"]
+    L += [f"• {r['inicio']}–{r['fim']} ({dias_txt(r.get('dias'))}): {r['filtro']} ligado → alerta" for r in alertas_ger()]
+    await msg.reply_text("\n".join(L))
 
 
 # ------------------------------------------------------------------ painel fixo (botões de todos os aparelhos)
@@ -1103,6 +1323,8 @@ def registrar_handlers(app):
     app.add_handler(CommandHandler(["ac_conferencia", "ac_ligados"], cmd_ac_conferencia))
     app.add_handler(CommandHandler("ac_evitar", cmd_ac_evitar))
     app.add_handler(CommandHandler("ac_painel", cmd_ac_painel))
+    app.add_handler(CommandHandler("ac_bloqueios", cmd_ac_bloqueios))
+    app.add_handler(CommandHandler("configurar_gerencia", cmd_configurar_gerencia))
     app.add_handler(CommandHandler(["ac_limite", "ac_ajuste", "ac_regras"], cmd_ac_regras))
     app.add_handler(CallbackQueryHandler(botao, pattern=r"^ac\|"))
     app.add_handler(CallbackQueryHandler(botao_horario, pattern=r"^ach\|"))
