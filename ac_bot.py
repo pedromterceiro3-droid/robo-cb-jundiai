@@ -105,6 +105,7 @@ def _ico(u):
 # ------------------------------------------------------------------ telas
 def kb_menu():
     return Kb([[Bt("🔌 Ligar / desligar um aparelho", callback_data="ac|m")],
+               [Bt("🌡️ Ajustar temperatura", callback_data="ac|tm")],
                [Bt("🏷️ Por área", callback_data="ac|a"), Bt("🔎 Quem está ligado", callback_data="ac|cfn")],
                [Bt("⏰ Horários", callback_data="ac|h"), Bt("📷 Ver imagem", callback_data="ac|img")],
                [Bt("Fechar", callback_data="ac|x")]])
@@ -112,6 +113,7 @@ def kb_menu():
 
 def kb_principal():
     return Kb([[Bt("🔌 Ligar / desligar um aparelho", callback_data="ac|m")],
+               [Bt("🌡️ Ajustar temperatura", callback_data="ac|tm")],
                [Bt("🏷️ Por área", callback_data="ac|a"), Bt("⏰ Horários", callback_data="ac|h")],
                [Bt("🔎 Quem está ligado", callback_data="ac|cfn"), Bt("🔄 Atualizar", callback_data="ac|r")]])
 
@@ -136,6 +138,12 @@ async def cmd_ac(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await msg.reply_photo(io.BytesIO(png), caption=legenda(ac), parse_mode=ParseMode.HTML,
                           reply_markup=kb_principal())
+
+
+def _eh_painel(m) -> bool:
+    """A mensagem é o painel fixado? Então nunca troca o painel: abre a tela nova embaixo."""
+    pn = B.ler(_arq("ac_estado.json"), {}).get("painel") or {}
+    return pn.get("msg") == getattr(m, "message_id", None) and str(pn.get("chat")) == str(getattr(m.chat, "id", ""))
 
 
 def _volta_cb(volta: str) -> str:
@@ -246,7 +254,7 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     async def tela(texto, kb):
         # da imagem: menu novo embaixo; de um menu em texto: troca o próprio menu (navegação)
-        if q.message.photo:
+        if q.message.photo or _eh_painel(q.message):
             await q.message.reply_text(B.limpar_texto(texto), parse_mode=ParseMode.HTML, reply_markup=kb)
         else:
             await q.edit_message_text(B.limpar_texto(texto), parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -294,7 +302,7 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     async def mostrar(texto, kb):
         # a partir da imagem ou da conferência: manda um menu novo; dentro de um menu: troca o próprio menu
-        if q.message.photo or volta_pedida in ("cf", "pn"):
+        if q.message.photo or volta_pedida in ("cf", "pn") or _eh_painel(q.message):
             await q.message.reply_text(B.limpar_texto(texto), parse_mode=ParseMode.HTML, reply_markup=kb)
         else:
             await q.edit_message_text(B.limpar_texto(texto), parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -330,7 +338,57 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             + (f"\nCom erro: {AI.erro_txt(x['erro'])}" if erro else "")
             + f"\n\n{'Ligar' if ligar else 'Desligar'} só este aparelho?",
             Kb([[Bt(f"✅ Sim, {'ligar' if ligar else 'desligar'}", callback_data=f"ac|s|{int(ligar)}|{x['id']}"),
-                 Bt("Cancelar" if volta in ("cf", "pn") else "⬅️ Voltar", callback_data=_volta_cb(volta))]]))
+                 Bt("Cancelar" if volta in ("cf", "pn") else "⬅️ Voltar", callback_data=_volta_cb(volta))]]
+               + ([[Bt("🌡️ Ajustar a temperatura dele", callback_data=f"ac|tu|{x['id']}")]] if x.get("ligado") else [])))
+    elif acao == "tm":  # lista dos ligados para ajustar a temperatura
+        lig = sorted([x for x in ac["unidades"] if x.get("ligado")],
+                     key=lambda x: (AI.ORDEM.index(AI.area(x["nome"])), x["nome"]))
+        await q.answer()
+        if not lig:
+            await mostrar("Nenhum aparelho ligado agora para ajustar a temperatura.",
+                          Kb([[Bt("☰ Menu do ar", callback_data="ac|menu")]]))
+            return
+        linhas, lin = [], []
+        for x in lig:
+            lin.append(Bt(f"{x['nome'][:16]} ({AI._num(x.get('alvo'))})", callback_data=f"ac|tu|{x['id']}"))
+            if len(lin) == 2:
+                linhas.append(lin)
+                lin = []
+        if lin:
+            linhas.append(lin)
+        if len(lig) > 1:
+            linhas.append([Bt(f"🌡️ Todos os ligados ({len(lig)})", callback_data="ac|tu|all")])
+        linhas.append([Bt("☰ Menu do ar", callback_data="ac|menu")])
+        await mostrar("<b>Ajustar temperatura</b>\nEscolha o aparelho (entre parênteses: o ajuste atual).",
+                      Kb(linhas))
+    elif acao == "tu":  # escolher a temperatura
+        alvo = partes[2]
+        lig = [x for x in ac["unidades"] if x.get("ligado")]
+        lst = lig if alvo == "all" else [x for x in ac["unidades"] if str(x["id"]) == alvo]
+        if not lst:
+            await q.answer("Aparelho não encontrado ou desligado.", show_alert=True)
+            return
+        await q.answer()
+        nome = f"todos os ligados ({len(lst)})" if alvo == "all" else lst[0]["nome"]
+        atual = "" if alvo == "all" else f"\nAgora: ambiente {AI._num(lst[0].get('temp'))}, ajuste {AI._num(lst[0].get('alvo'))}."
+        temps = [18, 20, 21, 22, 23, 24, 25, 26]
+        linhas = [[Bt(f"{t}°", callback_data=f"ac|ts|{alvo}|{t}") for t in temps[:4]],
+                  [Bt(f"{t}°", callback_data=f"ac|ts|{alvo}|{t}") for t in temps[4:]],
+                  [Bt("⬅️ Voltar", callback_data="ac|tm")]]
+        await mostrar(f"<b>Temperatura para {B.esc(nome)}</b>{atual}\nEscolha a nova temperatura:", Kb(linhas))
+    elif acao == "ts":  # manda o ajuste
+        alvo, temp = partes[2], float(partes[3])
+        lig = [x for x in ac["unidades"] if x.get("ligado")]
+        lst = lig if alvo == "all" else [x for x in ac["unidades"] if str(x["id"]) == alvo]
+        if not lst:
+            await q.answer("Aparelho não encontrado.", show_alert=True)
+            return
+        await q.answer("Enviando…")
+        quem = getattr(q.from_user, "first_name", None) or "alguém"
+        txt = (f"⏳ Ajustando para <b>{AI._num(temp)}</b> (pedido por {B.esc(quem)}): "
+               + ", ".join(B.esc(x["nome"]) for x in lst) + ". O resultado aparece aqui em alguns minutos.")
+        await pedir(context.bot, True, lst, f"temp:{q.from_user.id}", q.message.chat.id, q.message.message_id,
+                    txt, editar=True, temp=temp)
     elif acao == "c":
         ligar, quem = partes[2] == "1", partes[3]
         volta = partes[4] if len(partes) > 4 else "m"
@@ -1145,7 +1203,8 @@ def painel(ac) -> tuple[str, Kb, str]:
                 lin = []
         if lin:
             linhas.append(lin)
-    linhas.append([Bt("🔄 Atualizar", callback_data="ac|pnr"), Bt("☰ Menu do ar", callback_data="ac|menu")])
+    linhas.append([Bt("🌡️ Temperatura", callback_data="ac|tm"), Bt("🔄 Atualizar", callback_data="ac|pnr"),
+                   Bt("☰ Menu", callback_data="ac|menu")])
     assin = "|".join(f"{x['id']}:{int(bool(x.get('ligado')))}:{x.get('erro', '0')}" for x in sorted(u, key=lambda x: x["id"]))
     return txt, Kb(linhas), assin
 
