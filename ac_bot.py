@@ -546,6 +546,9 @@ async def botao_horario(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if partes[1] == "bl":
         await botao_liberar(q, partes[2], partes[3])
         return
+    if partes[1] in ("ba", "bk", "bm", "bt", "bv"):
+        await botao_aviso_bloq(update, context, partes[1], partes[2], partes[3] if len(partes) > 3 else None)
+        return
     if partes[1] == "tst":
         await q.answer("Isso é só um TESTE: nada foi adiado nem desligado. No aviso de verdade, este botão "
                        "funciona.", show_alert=True)
@@ -994,7 +997,9 @@ async def cmd_ac_regras(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ------------------------------------------------------------------ bloqueios (períodos em que o ar fica desligado)
 BLOQ_PADRAO = [  # pedido do Pedro (08/12): salões, recepção, bar e WC
     {"id": "manha", "inicio": "07:00", "fim": "11:00", "filtro": "JERI CANOA RECEPÇÃO BAR WC", "religar": False},
-    {"id": "tarde", "inicio": "14:00", "fim": "17:30", "filtro": "JERI CANOA RECEPÇÃO BAR WC", "religar": True},
+    # 09/12: passou para 14:30, com aviso 5 min antes (adiar / manter alguns / desligar agora), como o das 21:35
+    {"id": "tarde", "inicio": "14:30", "fim": "17:30", "filtro": "JERI CANOA RECEPÇÃO BAR WC", "religar": True,
+     "aviso": True},
 ]
 
 
@@ -1022,20 +1027,37 @@ async def bloqueio_tick(bot, ac, est):
         fim = hj.replace(hour=h2, minute=m2, second=0, microsecond=0)
         k = hashlib.md5(f"{hoje}|{r['id']}".encode()).hexdigest()[:8]
         st = todos.setdefault(k, {"dia": hoje, "id": r["id"], "ped": {}, "libera": []})
+        if st.get("ini_adiado"):
+            ini = min(datetime.fromisoformat(st["ini_adiado"]), fim)
         bate = [u for u in ac["unidades"] if _bate(u["nome"], r["filtro"])]
+        # aviso antes de desligar (com botões), igual ao horário das 21:35
+        if r.get("aviso") and not st.get("inicio_feito") and not st.get("avisado") \
+                and ini - timedelta(minutes=AVISO_MIN()) <= hj < ini:
+            st["avisado"] = True
+            lig = [u for u in bate if u.get("ligado")]
+            if lig:
+                m = await avisar(bot, texto_aviso_bloq(r, st, lig, ini), reply_markup=kb_aviso_bloq(k))
+                st["msg"] = m.message_id if m else None
+            continue
         if ini <= hj < fim:
             agora_ts = time.time()
             lig = [u for u in bate if u.get("ligado") and str(u["id"]) not in st["libera"]
                    and agora_ts - st["ped"].get(str(u["id"]), 0) > 6 * 60]
             if not st.get("inicio_feito"):
                 st["inicio_feito"] = True
+                if st.get("msg"):  # tira os botões do aviso
+                    try:
+                        chat, _ = destino()
+                        await bot.edit_message_reply_markup(chat, st["msg"], reply_markup=None)
+                    except Exception:
+                        pass
                 if r.get("religar"):
                     st["religar"] = [str(u["id"]) for u in lig]
                 if not lig:
                     continue
                 for u in lig:
                     st["ped"][str(u["id"])] = agora_ts
-                texto = (f"⏸️ <b>Ar desligado das {r['inicio']} às {r['fim']}</b>: desligando {len(lig)} aparelho(s)"
+                texto = (f"⏸️ <b>Ar desligado das {ini:%H:%M} às {r['fim']}</b>: desligando {len(lig)} aparelho(s)"
                          + (f". Voltam a ligar às {r['fim']}." if r.get("religar") else ".") + "\n"
                          + ", ".join(B.esc(u["nome"]) for u in lig))
                 m = await avisar(bot, texto)
@@ -1062,13 +1084,105 @@ async def bloqueio_tick(bot, ac, est):
             lst = [u for u in bate if str(u["id"]) in ids and not u.get("ligado")]
             if not lst:
                 continue
-            texto = (f"▶️ <b>{r['fim']}: religando o ar</b> que estava ligado às {r['inicio']} ({len(lst)}):\n"
+            texto = (f"▶️ <b>{r['fim']}: religando o ar</b> que foi desligado na pausa ({len(lst)}):\n"
                      + ", ".join(B.esc(u["nome"]) for u in lst))
             m = await avisar(bot, texto)
             chat, _ = destino()
             await pedir(bot, True, lst, f"bloqueio:{r['id']}", chat, m.message_id if m else None, texto,
                         editar=False)
     est["bloq"] = todos
+
+
+def texto_aviso_bloq(r, st, lig, ini) -> str:
+    fica = [u for u in lig if str(u["id"]) in st["libera"]]
+    sai = [u for u in lig if str(u["id"]) not in st["libera"]]
+    L = [f"<b>Ar-condicionado vai desligar às {ini:%H:%M}</b> ⏰ (pausa até {r['fim']}"
+         + (", depois religa sozinho)" if r.get("religar") else ")"),
+         f"Vão desligar ({len(sai)}): " + (", ".join(B.esc(u["nome"]) for u in sai) or "nenhum")]
+    if fica:
+        L.append(f"Ficam ligados ({len(fica)}): " + ", ".join(B.esc(u["nome"]) for u in fica))
+    L += ["", f"Ainda precisa? <b>Adiar {ADIAR_MIN()} min</b> adia todos; "
+              "<b>Manter alguns ligados</b> escolhe quais não desligar."]
+    return "\n".join(L)
+
+
+def kb_aviso_bloq(k):
+    return Kb([[Bt(f"⏸️ Adiar {ADIAR_MIN()} min", callback_data=f"ach|ba|{k}"),
+                Bt("Pode desligar agora", callback_data=f"ach|bk|{k}")],
+               [Bt("✋ Manter alguns ligados", callback_data=f"ach|bm|{k}")]])
+
+
+async def botao_aviso_bloq(update, context, acao, k, extra=None):
+    q = update.callback_query
+    est = B.ler(_arq("ac_estado.json"), {})
+    st = (est.get("bloq") or {}).get(k)
+    r = next((r for r in bloqueios() if st and r["id"] == st.get("id")), None)
+    if not st or not r or st.get("inicio_feito"):
+        await q.answer("Esse desligamento já aconteceu.", show_alert=True)
+        try:
+            await q.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        return
+    if not pode_operar(q.from_user.id, q.message.chat.id):
+        await q.answer("Só pessoas do grupo podem mexer nisso.", show_alert=True)
+        return
+    hj = _agora()
+    h1, m1 = map(int, r["inicio"].split(":"))
+    ini = datetime.fromisoformat(st["ini_adiado"]) if st.get("ini_adiado") else \
+        hj.replace(hour=h1, minute=m1, second=0, microsecond=0)
+    quem = getattr(q.from_user, "first_name", None) or "alguém"
+    try:
+        ac = await asyncio.to_thread(retrato)
+        lig = [u for u in ac["unidades"] if u.get("ligado") and _bate(u["nome"], r["filtro"])]
+    except Exception as e:
+        await q.answer(f"Sem dados do ar: {str(e)[:150]}", show_alert=True)
+        return
+    if acao == "ba":
+        novo = max(ini, hj) + timedelta(minutes=ADIAR_MIN())
+        st["ini_adiado"] = novo.isoformat()
+        st["avisado"] = False
+        st["msg"] = None
+        B.gravar(_arq("ac_estado.json"), est)
+        await q.answer(f"Adiado para {novo:%H:%M}")
+        await q.edit_message_text(B.limpar_texto(f"<b>Desligamento do ar adiado para {novo:%H:%M}</b> ⏸️\n"
+                                                 f"Adiado por {B.esc(quem)}. Aviso de novo {AVISO_MIN()} min antes."),
+                                  parse_mode=ParseMode.HTML)
+    elif acao == "bk":
+        st["ini_adiado"] = hj.isoformat()
+        B.gravar(_arq("ac_estado.json"), est)
+        await q.answer("Desligando…")
+        await q.edit_message_reply_markup(reply_markup=None)
+        await vigiar(context)
+    else:  # bm (menu), bt (troca), bv (voltar)
+        if acao == "bt":
+            i = str(extra)
+            if i in st["libera"]:
+                st["libera"].remove(i)
+            else:
+                st["libera"].append(i)
+            B.gravar(_arq("ac_estado.json"), est)
+        await q.answer()
+        if acao == "bv":
+            kb = kb_aviso_bloq(k)
+        else:
+            linhas, lin = [], []
+            for u in lig:
+                fica = str(u["id"]) in st["libera"]
+                lin.append(Bt(f"{'✅ fica' if fica else '⚪ desliga'} · {u['nome'][:18]}",
+                              callback_data=f"ach|bt|{k}|{u['id']}"))
+                if len(lin) == 2:
+                    linhas.append(lin)
+                    lin = []
+            if lin:
+                linhas.append(lin)
+            linhas.append([Bt("⬅️ Pronto", callback_data=f"ach|bv|{k}")])
+            kb = Kb(linhas)
+        try:
+            await q.edit_message_text(B.limpar_texto(texto_aviso_bloq(r, st, lig, ini)), parse_mode=ParseMode.HTML,
+                                      reply_markup=kb)
+        except Exception:
+            pass
 
 
 async def botao_liberar(q, k, uid):
