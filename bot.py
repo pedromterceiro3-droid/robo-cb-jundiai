@@ -470,9 +470,17 @@ async def cobrar_leankeep(context, cob, rodada):
     if not ativs:
         if rodada == 1 and bx_ja_respondido(cob, "r") and not TESTE.get():
             return  # alguém já confirmou pelo botão e o robô já agradeceu: não repete no grupo
-        if rodada == 1:  # no horário do prazo, confirma que está tudo em dia
-            await enviar_grupo(bot,
-                         f"✅ <b>{esc(cob['nome'])}</b>: tudo baixado no Leankeep. Valeu, equipe!")
+        if rodada == 1:  # no horário do prazo, confirma que está tudo em dia (com a hora da baixa)
+            hora = None
+            try:
+                dref = data_ref(cob)
+                horas = await asyncio.wait_for(asyncio.to_thread(
+                    horas_baixa, sorted({dref, hoje()}), None, cob.get("palavras")), 120)
+                hora = max(horas.values()) if horas else None
+            except Exception:
+                pass
+            quando = f", baixa realizada às <b>{hora:%H:%M}</b>" if hora else ""
+            await enviar_grupo(bot, f"✅ <b>{esc(cob['nome'])}</b>: conferido{quando}. Valeu, equipe!")
         return
 
     cads = cadastros()
@@ -2727,8 +2735,19 @@ async def vigiar_atrasos(context: ContextTypes.DEFAULT_TYPE):
                 continue
             janela = (f"entre {datetime.fromisoformat(ultima).strftime('%H:%M')} e {agora.strftime('%H:%M')}"
                       if ultima else f"até {agora.strftime('%H:%M')}")
-            await enviar(context.bot, CFG.get("gestor_chat_id"),
-                         texto_baixa_atrasada(cob, dia, janela, baixadas.values()))
+            try:  # hora exata da baixa (aba Baixadas da Agenda), procurando no dia e nos seguintes
+                horas = await asyncio.wait_for(asyncio.to_thread(
+                    horas_baixa, sorted({dia, *(dia + timedelta(days=i) for i in range(1, 3)
+                                                if dia + timedelta(days=i) <= agora.date())}),
+                    set(baixadas)), 120)
+            except Exception:
+                horas = {}
+            hora = max(horas.values()) if horas else None
+            txt_atraso = texto_baixa_atrasada(cob, dia, janela, baixadas.values(), hora)
+            if CFG.get("grupo_chat_id") and cob.get("atraso_no_grupo", True):
+                await enviar_grupo(context.bot, txt_atraso)
+            else:
+                await enviar(context.bot, CFG.get("gestor_chat_id"), txt_atraso)
             hist = ler(ARQ_HIST_ATRASO, {})
             for n in baixadas:
                 hist[n] = dia_s
@@ -2744,10 +2763,38 @@ async def vigiar_atrasos(context: ContextTypes.DEFAULT_TYPE):
     gravar(ARQ_ATRASO, dados)
 
 
-def texto_baixa_atrasada(cob, dia: date, janela: str, descricoes) -> str:
-    linhas = [f"⚠️ <b>Baixa em atraso</b> — {esc(cob['nome'])}",
-              f"Prazo: {esc(txt_prazo(cob))} de {dia.strftime('%d/%m')} · baixada {janela}"]
+AVISO_FORA_DO_HORARIO = ("Sempre que perder o horário de uma atividade, <b>não faça a baixa em atraso</b>: "
+                         "comunique <b>imediatamente</b> a diretoria de manutenção.")
+
+
+def horas_baixa(dias, numeros=None, palavras=None) -> dict:
+    """Hora em que cada atividade foi baixada, lida da aba BAIXADAS da Agenda do Leankeep
+    (o horário que aparece lá é o da baixa). Devolve {numero: datetime}; com palavras, filtra pelo nome."""
+    saida = {}
+    for d in dias:
+        try:
+            itens = LK.agenda(d, True, CFG.get("unidade"))
+        except Exception as e:
+            log.warning("Hora da baixa: Agenda (baixadas) falhou: %s", e)
+            continue
+        for a in itens:
+            if numeros is not None and a.numero not in numeros:
+                continue
+            if palavras and not any(normalizar(p) in normalizar(a.descricao + " " + a.plano) for p in palavras):
+                continue
+            t = _dt(a.realizada or a.data)
+            if t:
+                saida[a.numero] = max(t, saida.get(a.numero, t))
+    return saida
+
+
+def texto_baixa_atrasada(cob, dia: date, janela: str, descricoes, hora: datetime | None = None) -> str:
+    quando = f"baixa realizada às <b>{hora:%H:%M}</b>" + (f" de {hora:%d/%m}" if hora.date() != dia else "") \
+        if hora else f"baixada {janela}"
+    linhas = [f"⚠️ <b>{esc(cob['nome'])}: baixado fora do horário</b> 🚨",
+              f"Prazo: {esc(txt_prazo(cob))} de {dia.strftime('%d/%m')} · {quando}"]
     linhas += [f"   ▫️ {esc(legivel(d))}" for d in descricoes]
+    linhas += ["", AVISO_FORA_DO_HORARIO]
     return "\n".join(linhas)
 
 
