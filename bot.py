@@ -5458,6 +5458,50 @@ async def cmd_tagme_campos(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await enviar(context.bot, update.effective_chat.id, "\n".join(L))
 
 
+async def cmd_testar_baixa(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/testar_baixa [nome] – SÓ NO PRIVADO, só leitura: mostra a hora da baixa de cada cobrança de hoje
+    e a mensagem que o grupo receberia (no horário ou fora do horário). Não manda nada no grupo."""
+    msg = update.effective_message
+    if not _eh_gestor(update):
+        await msg.reply_text("Só o gestor pode usar /testar_baixa.")
+        return
+    if MODO != "leankeep" or not LK:
+        await msg.reply_text("O robô está sem acesso ao Leankeep.")
+        return
+    filtro = normalizar(" ".join(context.args)) if context.args else ""
+    cobs = [c for c in CFG.get("cobrancas", []) if roda_hoje(c, data_ref(c)) and not c.get("so_gestor")
+            and (not filtro or filtro in normalizar(c["nome"]))]
+    if not cobs:
+        await msg.reply_text("Nenhuma cobrança de hoje com esse nome.")
+        return
+    await msg.reply_text(f"🔎 Lendo as baixas de hoje no Leankeep ({len(cobs)} cobrança(s))… só leitura.")
+    for cob in cobs:
+        dref = data_ref(cob)
+        try:
+            horas = await asyncio.wait_for(asyncio.to_thread(
+                horas_baixa, sorted({dref, hoje()}), None, cob.get("palavras")), 150)
+            pend = sem_duplicadas(await buscar_pendentes(cob.get("palavras"), dref, cob.get("excluir")))
+        except Exception as e:
+            await msg.reply_text(f"{cob['nome']}: erro ao ler o Leankeep: {e}")
+            continue
+        h, m = hm(cob["prazo"])
+        prazo = datetime.combine(dref + timedelta(days=1 if vira_meia_noite(cob) else 0),
+                                 datetime.min.time(), FUSO).replace(hour=h, minute=m)
+        hora = max(horas.values()) if horas else None
+        L = [f"<b>TESTE – {esc(cob['nome'])}</b> (prazo {esc(txt_prazo(cob))})"]
+        if pend:
+            L.append(f"Ainda pendente no Leankeep: {len(pend)} atividade(s).")
+        if not hora:
+            L.append("Nenhuma baixa encontrada ainda na aba Baixadas da Agenda.")
+        elif hora <= prazo:
+            L += [f"Baixa às {hora:%H:%M}: <b>no horário</b>. O grupo receberia:", "",
+                  f"✅ <b>{esc(cob['nome'])}</b>: conferido, baixa realizada às <b>{hora:%H:%M}</b>. Valeu, equipe!"]
+        else:
+            L += [f"Baixa às {hora:%H:%M}: <b>fora do horário</b>. O grupo receberia:", "",
+                  texto_baixa_atrasada(cob, dref, "", [cob["nome"]], hora)]
+        await enviar(context.bot, update.effective_chat.id, "\n".join(L))
+
+
 async def cmd_testar_leankeep(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/testar_leankeep – TESTE só de leitura da parte antiga do Leankeep: abre o formulário de
     ocorrência nova, lista grupos e áreas da unidade. Não salva nada no Leankeep."""
@@ -6202,6 +6246,7 @@ def montar_app(token: str) -> Application:
     app.add_handler(CommandHandler("reativar", cmd_reativar))
     app.add_handler(CommandHandler("apagar", cmd_apagar))
     app.add_handler(CommandHandler("testar_leankeep", cmd_testar_leankeep))
+    app.add_handler(CommandHandler("testar_baixa", cmd_testar_baixa))
     app.add_handler(CommandHandler("tagme_campos", cmd_tagme_campos))
     app.add_handler(CommandHandler("cardapio", cmd_cardapio))
     app.add_handler(CommandHandler("configurar_cardapio", cmd_configurar_cardapio))
