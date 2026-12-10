@@ -108,6 +108,8 @@ def kb_menu():
                [Bt("🌡️ Ajustar temperatura", callback_data="ac|tm")],
                [Bt("🏷️ Por área", callback_data="ac|a"), Bt("🔎 Quem está ligado", callback_data="ac|cfn")],
                [Bt("⏰ Horários", callback_data="ac|h"), Bt("📷 Ver imagem", callback_data="ac|img")],
+               [Bt("🔓 Ligar fora do horário programado", callback_data="ac|lf")],
+               [Bt("🧪 Testar equipamentos", callback_data="ac|tt")],
                [Bt("Fechar", callback_data="ac|x")]])
 
 
@@ -115,7 +117,9 @@ def kb_principal():
     return Kb([[Bt("🔌 Ligar / desligar um aparelho", callback_data="ac|m")],
                [Bt("🌡️ Ajustar temperatura", callback_data="ac|tm")],
                [Bt("🏷️ Por área", callback_data="ac|a"), Bt("⏰ Horários", callback_data="ac|h")],
-               [Bt("🔎 Quem está ligado", callback_data="ac|cfn"), Bt("🔄 Atualizar", callback_data="ac|r")]])
+               [Bt("🔎 Quem está ligado", callback_data="ac|cfn"), Bt("🔄 Atualizar", callback_data="ac|r")],
+               [Bt("🔓 Ligar fora do horário programado", callback_data="ac|lf")],
+               [Bt("🧪 Testar equipamentos", callback_data="ac|tt")]])
 
 
 def legenda(ac) -> str:
@@ -340,6 +344,68 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             Kb([[Bt(f"✅ Sim, {'ligar' if ligar else 'desligar'}", callback_data=f"ac|s|{int(ligar)}|{x['id']}"),
                  Bt("Cancelar" if volta in ("cf", "pn") else "⬅️ Voltar", callback_data=_volta_cb(volta))]]
                + ([[Bt("🌡️ Ajustar a temperatura dele", callback_data=f"ac|tu|{x['id']}")]] if x.get("ligado") else [])))
+    elif acao == "lf":  # ligar fora do horário programado: escolher o que liberar
+        await q.answer()
+        ativos = bloqueios_ativos()
+        if not ativos:
+            await mostrar("🔓 Agora <b>não há período desligado</b> valendo: pode ligar normalmente.\n"
+                          + "Períodos programados: " + "; ".join(f"{r['inicio']}–{r['fim']}" for r in bloqueios()),
+                          Kb([[Bt("☰ Menu do ar", callback_data="ac|menu")]]))
+            return
+        r = ativos[0]
+        linhas = [[Bt("🔓 Liberar TODOS", callback_data="ac|lfg|all")]]
+        for i, a in enumerate(AI.ORDEM):
+            if any(AI.area(x["nome"]) == a and _bate(x["nome"], r["filtro"]) for x in ac["unidades"]):
+                linhas.append([Bt(f"🔓 {a}", callback_data=f"ac|lfg|a{i}")])
+        linhas.append([Bt("☰ Menu do ar", callback_data="ac|menu")])
+        await mostrar(f"<b>Ligar fora do horário programado</b>\nAgora o ar fica desligado até as <b>{r['fim']}</b> "
+                      "nesses setores. Liberando, o robô <b>não desliga</b> mais até o fim desse período e "
+                      "vocês podem ligar à vontade.\n\nO que liberar?", Kb(linhas))
+    elif acao == "lfg":
+        quem = partes[2]
+        lst = _alvos_teste(ac, quem)
+        liberar_no_bloqueio([x["id"] for x in lst])
+        r = (bloqueios_ativos() or [{"fim": "o fim do período"}])[0]
+        nome = getattr(q.from_user, "first_name", None) or "alguém"
+        await q.answer("Liberado!")
+        desl = [x for x in lst if not x.get("ligado")]
+        kb = Kb([[Bt(f"🟢 Ligar agora os desligados ({len(desl)})", callback_data=f"ac|c|1|{quem}|cf")]]) \
+            if desl else None
+        txt = (f"🔓 <b>{B.esc(nome_alvo(quem, ac)[:1].upper() + nome_alvo(quem, ac)[1:])} liberado(s) até {r['fim']}</b> (por {B.esc(nome)}).\n"
+               "O robô não vai desligar esses aparelhos até o fim do período. Pode ligar pelo controle, pela central "
+               "ou aqui.")
+        try:
+            await q.message.reply_text(B.limpar_texto(txt), parse_mode=ParseMode.HTML, reply_markup=kb)
+        except Exception:
+            pass
+    elif acao == "tt":  # testar equipamentos: escolher todos ou uma área
+        await q.answer()
+        est = B.ler(_arq("ac_estado.json"), {})
+        if est.get("teste"):
+            fim = datetime.fromisoformat(est["teste"]["fim"])
+            await mostrar(f"🧪 Já tem um teste rodando (termina às {fim:%H:%M}).",
+                          Kb([[Bt("☰ Menu do ar", callback_data="ac|menu")]]))
+            return
+        linhas = [[Bt(f"🧪 Testar TODOS ({len(ac['unidades'])})", callback_data="ac|tc|all")]]
+        for i, a in enumerate(AI.ORDEM):
+            n = sum(1 for x in ac["unidades"] if AI.area(x["nome"]) == a)
+            if n:
+                linhas.append([Bt(f"🧪 {a} ({n})", callback_data=f"ac|tc|a{i}")])
+        linhas.append([Bt("☰ Menu do ar", callback_data="ac|menu")])
+        await mostrar(f"<b>Testar equipamentos</b>\nLiga os aparelhos em <b>{TESTE_TEMP:g}°</b> por "
+                      f"<b>{TESTE_MIN} min</b>, mede se a temperatura caiu e depois <b>volta cada um como estava</b> "
+                      "(ligado/desligado e temperatura).\n\nO que testar?", Kb(linhas))
+    elif acao == "tc":  # confirmar
+        quem = partes[2]
+        lst = _alvos_teste(ac, quem)
+        await q.answer()
+        await mostrar(f"🧪 Testar <b>{len(lst)}</b> aparelho(s) de {B.esc(nome_alvo(quem, ac))}?\n"
+                      f"Todos vão ligar em {TESTE_MIN} min a {TESTE_TEMP:g}° e depois voltam como estavam.",
+                      Kb([[Bt("✅ Sim, começar o teste", callback_data=f"ac|tgo|{quem}"),
+                           Bt("⬅️ Voltar", callback_data="ac|tt")]]))
+    elif acao == "tgo":
+        await q.answer("Começando o teste…")
+        await iniciar_teste(context.bot, ac, partes[2], q)
     elif acao == "tm":  # lista dos ligados para ajustar a temperatura
         lig = sorted([x for x in ac["unidades"] if x.get("ligado")],
                      key=lambda x: (AI.ORDEM.index(AI.area(x["nome"])), x["nome"]))
@@ -656,6 +722,7 @@ async def vigiar(context: ContextTypes.DEFAULT_TYPE):
     await horarios_tick(bot, ac, est)
     await conferencias_tick(bot, ac, est)
     await temperatura_tick(bot, ac, est)
+    await teste_tick(bot, ac, est)
     await bloqueio_tick(bot, ac, est)
     await alertas_tick(bot, ac, est)
     await painel_tick(bot, ac, est)
@@ -879,7 +946,8 @@ async def temperatura_tick(bot, ac, est):
     # 1) ambiente acima do limite (só aparelhos ligados: desligado esquenta mesmo)
     quente = est.get("quente") or {}
     novos, voltou = [], []
-    for u in ac["unidades"]:
+    testando = em_teste(est)
+    for u in [u for u in ac["unidades"] if str(u["id"]) not in testando]:
         k, t = str(u["id"]), u.get("temp")
         if u.get("ligado") and t is not None and t > r["limite"]:
             if k not in quente:
@@ -904,7 +972,8 @@ async def temperatura_tick(bot, ac, est):
     if perg.get("dia") != hoje:
         perg = {"dia": hoje, "ids": [], "grupos": {}}
     baixos = [u for u in _ligados(ac) if u.get("alvo") is not None and u["alvo"] <= r["ajuste_min"]
-              and str(u["id"]) not in perg["ids"] and not _nome_bate_frase(u["nome"], r.get("ajuste_excecoes"))]
+              and str(u["id"]) not in perg["ids"] and not _nome_bate_frase(u["nome"], r.get("ajuste_excecoes"))
+              and str(u["id"]) not in testando]
     if baixos:
         g = uuid4_curto()
         perg["grupos"][g] = [str(u["id"]) for u in baixos]
@@ -994,6 +1063,125 @@ async def cmd_ac_regras(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"{AI._num(r['ajuste_min'])} ou menos (/ac_ajuste 18 24)")
 
 
+# ------------------------------------------------------------------ teste dos equipamentos
+TESTE_MIN = 15
+TESTE_TEMP = 18.0
+TESTE_QUEDA_OK = 1.0   # caiu pelo menos isso em 15 min = está gelando
+
+
+def em_teste(est) -> set:
+    """Aparelhos no teste (e até 10 min depois, enquanto voltam ao normal): sem alertas nem bloqueio."""
+    t = est.get("teste") or {}
+    ids = set(t.get("ids") or [])
+    pos = est.get("teste_pos") or {}
+    if pos and time.time() < pos.get("ate", 0):
+        ids |= set(pos.get("ids") or [])
+    return ids
+
+
+def _alvos_teste(ac, quem):
+    u = ac["unidades"]
+    if quem == "all":
+        return list(u)
+    if quem.startswith("a"):
+        return [x for x in u if AI.area(x["nome"]) == AI.ORDEM[int(quem[1:])]]
+    return [x for x in u if str(x["id"]) == quem]
+
+
+async def iniciar_teste(bot, ac, quem, q):
+    lst = _alvos_teste(ac, quem)
+    est = B.ler(_arq("ac_estado.json"), {})
+    if est.get("teste") or not lst:
+        await q.edit_message_text("Já tem um teste rodando ou não há aparelhos para testar.")
+        return
+    agora = _agora()
+    nome = getattr(q.from_user, "first_name", None) or "alguém"
+    est["teste"] = {
+        "inicio": agora.isoformat(), "fim": (agora + timedelta(minutes=TESTE_MIN + 2)).isoformat(),
+        "ids": [str(x["id"]) for x in lst], "quem": nome, "chat": q.message.chat.id, "msg": q.message.message_id,
+        "antes": {str(x["id"]): {"ligado": bool(x.get("ligado")), "alvo": x.get("alvo"), "temp": x.get("temp"),
+                                 "modo": x.get("modo")} for x in lst},
+        "ok_ligar": False,
+    }
+    B.gravar(_arq("ac_estado.json"), est)
+    liberar_no_bloqueio([x["id"] for x in lst])  # a pausa/bloqueio não desliga no meio do teste
+    desl = [x for x in lst if not x.get("ligado")]
+    if desl:
+        await pedir(bot, True, desl, f"teste:{nome}", q.message.chat.id, None, "", editar=False, acompanhar=False)
+    await pedir(bot, True, lst, f"teste:{nome}", q.message.chat.id, None, "", editar=False, temp=TESTE_TEMP,
+                acompanhar=False)
+    fim = agora + timedelta(minutes=TESTE_MIN + 2)
+    txt = (f"🧪 <b>Teste dos equipamentos começou</b> (pedido por {B.esc(nome)})\n"
+           f"{len(lst)} aparelho(s) ligando em {TESTE_TEMP:g}°. Resultado por volta das <b>{fim:%H:%M}</b>, "
+           "e depois cada um volta como estava.")
+    try:
+        await q.edit_message_text(B.limpar_texto(txt), parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
+
+
+async def teste_tick(bot, ac, est):
+    t = est.get("teste")
+    if not t:
+        return
+    hj = _agora()
+    ini = datetime.fromisoformat(t["inicio"])
+    por_id = {str(u["id"]): u for u in ac["unidades"]}
+    # a temperatura "de partida" é medida quando o aparelho aparece ligado (a central demora 1-2 min)
+    for i in t["ids"]:
+        u = por_id.get(i)
+        if u and u.get("ligado") and "partida" not in t["antes"][i]:
+            t["antes"][i]["partida"] = u.get("temp")
+    if hj < datetime.fromisoformat(t["fim"]):
+        return
+    # resultado
+    bons, ruins, erros, desligados = [], [], [], []
+    for i in t["ids"]:
+        u = por_id.get(i)
+        a = t["antes"][i]
+        if not u:
+            continue
+        if str(u.get("erro", "0")) not in ("0", ""):
+            erros.append(f"🔴 <b>{B.esc(u['nome'])}</b>: erro {AI.erro_txt(u['erro'])}")
+            continue
+        if not u.get("ligado"):
+            desligados.append(f"⚪ <b>{B.esc(u['nome'])}</b>: não ligou")
+            continue
+        t0 = a.get("partida", a.get("temp"))
+        t1 = u.get("temp")
+        if t0 is None or t1 is None:
+            ruins.append(f"⚠️ <b>{B.esc(u['nome'])}</b>: sem leitura de temperatura")
+            continue
+        queda = t0 - t1
+        modo = str(u.get("modo") or "").upper()
+        extra = f" · modo {AI.MODOS.get(modo, modo.title())}" if modo and modo != "COOL" else ""
+        linha = f"<b>{B.esc(u['nome'])}</b>: {AI._num(t0)} → {AI._num(t1)} ({'−' if queda >= 0 else '+'}{f"{abs(queda):.1f}".replace(".", ",")}°){extra}"
+        (bons if queda >= TESTE_QUEDA_OK and not extra else ruins).append(
+            ("✅ " if queda >= TESTE_QUEDA_OK and not extra else "⚠️ ") + linha
+            + ("" if queda >= TESTE_QUEDA_OK and not extra else " – <b>não está gelando bem</b>"))
+    L = [f"🧪 <b>Resultado do teste dos equipamentos</b> ({TESTE_MIN} min a {TESTE_TEMP:g}°, pedido por {B.esc(t['quem'])})",
+         f"✅ {len(bons)} gelando · ⚠️ {len(ruins)} com problema · 🔴 {len(erros)} com erro"
+         + (f" · ⚪ {len(desligados)} não ligaram" if desligados else ""), ""]
+    L += ruins + erros + desligados + ([""] if (ruins or erros or desligados) and bons else []) + bons
+    L += ["", f"Critério: a temperatura do ambiente tem que cair pelo menos {TESTE_QUEDA_OK:g}° em {TESTE_MIN} min. "
+              "Ambiente com porta aberta ou muita gente pode cair menos.",
+          "Agora cada aparelho volta como estava antes do teste."]
+    await bot.send_message(t["chat"], "\n".join(L), parse_mode=ParseMode.HTML)
+    # volta como estava: temperatura de antes (agrupada) e desliga os que estavam desligados
+    por_temp = {}
+    for i in t["ids"]:
+        a, u = t["antes"][i], por_id.get(i)
+        if u and a.get("alvo") is not None and a["alvo"] != TESTE_TEMP:
+            por_temp.setdefault(a["alvo"], []).append(u)
+    for alvo, lst in por_temp.items():
+        await pedir(bot, True, lst, "teste:volta", t["chat"], None, "", editar=False, temp=alvo, acompanhar=False)
+    desl = [por_id[i] for i in t["ids"] if i in por_id and not t["antes"][i]["ligado"]]
+    if desl:
+        await pedir(bot, False, desl, "teste:volta", t["chat"], None, "", editar=False, acompanhar=False)
+    est["teste_pos"] = {"ids": t["ids"], "ate": time.time() + 10 * 60}
+    est["teste"] = None
+
+
 # ------------------------------------------------------------------ bloqueios (períodos em que o ar fica desligado)
 BLOQ_PADRAO = [  # pedido do Pedro (08/12): salões, recepção, bar e WC
     {"id": "manha", "inicio": "07:00", "fim": "11:00", "filtro": "JERI CANOA RECEPÇÃO BAR WC", "religar": False},
@@ -1042,6 +1230,7 @@ async def bloqueio_tick(bot, ac, est):
         if ini <= hj < fim:
             agora_ts = time.time()
             lig = [u for u in bate if u.get("ligado") and str(u["id"]) not in st["libera"]
+                   and str(u["id"]) not in em_teste(est)
                    and agora_ts - st["ped"].get(str(u["id"]), 0) > 6 * 60]
             if not st.get("inicio_feito"):
                 st["inicio_feito"] = True
@@ -1072,6 +1261,7 @@ async def bloqueio_tick(bot, ac, est):
                          "Desligando de novo: " + ", ".join(B.esc(u["nome"]) for u in lig))
                 linhas = [[Bt(f"✅ Liberar {u['nome'][:16]} até {r['fim']}", callback_data=f"ach|bl|{k}|{u['id']}")]
                           for u in lig[:6]]
+                linhas.insert(0, [Bt(f"🔓 Liberar TODOS até {r['fim']}", callback_data="ac|lfg|all")])
                 m = await avisar(bot, texto, reply_markup=Kb(linhas))
                 chat, _ = destino()
                 await pedir(bot, False, lig, f"bloqueio:{r['id']}", chat, None, texto, editar=False,
@@ -1206,6 +1396,26 @@ async def botao_liberar(q, k, uid):
         pass
 
 
+def bloqueios_ativos() -> list[dict]:
+    """Períodos desligados valendo agora (considerando adiamentos de hoje)."""
+    hj = _agora()
+    est = B.ler(_arq("ac_estado.json"), {})
+    sts = {v.get("id"): v for v in (est.get("bloq") or {}).values() if v.get("dia") == hj.date().isoformat()}
+    out = []
+    for r in bloqueios():
+        if r.get("dias") and hj.weekday() not in r["dias"]:
+            continue
+        h1, m1 = map(int, r["inicio"].split(":"))
+        h2, m2 = map(int, r["fim"].split(":"))
+        ini = hj.replace(hour=h1, minute=m1, second=0, microsecond=0)
+        st = sts.get(r["id"]) or {}
+        if st.get("ini_adiado"):
+            ini = datetime.fromisoformat(st["ini_adiado"])
+        if ini <= hj < hj.replace(hour=h2, minute=m2, second=0, microsecond=0):
+            out.append(r)
+    return out
+
+
 def liberar_no_bloqueio(ids):
     """Quem LIGA pelo robô durante um período desligado libera o aparelho até o fim do período."""
     est = B.ler(_arq("ac_estado.json"), {})
@@ -1253,7 +1463,8 @@ async def alertas_tick(bot, ac, est):
             continue
         k = f"{hoje}|{r['id']}"
         st = todos.setdefault(k, {})
-        lig = [u for u in ac["unidades"] if u.get("ligado") and _bate(u["nome"], r["filtro"])]
+        lig = [u for u in ac["unidades"] if u.get("ligado") and _bate(u["nome"], r["filtro"])
+               and str(u["id"]) not in em_teste(est)]
         novos = [u for u in lig if time.time() - st.get(str(u["id"]), 0) > 30 * 60]
         if not novos:
             continue
@@ -1319,6 +1530,8 @@ def painel(ac) -> tuple[str, Kb, str]:
             linhas.append(lin)
     linhas.append([Bt("🌡️ Temperatura", callback_data="ac|tm"), Bt("🔄 Atualizar", callback_data="ac|pnr"),
                    Bt("☰ Menu", callback_data="ac|menu")])
+    linhas.append([Bt("🔓 Ligar fora do horário", callback_data="ac|lf"),
+                   Bt("🧪 Testar", callback_data="ac|tt")])
     assin = "|".join(f"{x['id']}:{int(bool(x.get('ligado')))}:{x.get('erro', '0')}" for x in sorted(u, key=lambda x: x["id"]))
     return txt, Kb(linhas), assin
 
