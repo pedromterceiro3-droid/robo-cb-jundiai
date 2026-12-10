@@ -2788,6 +2788,21 @@ def horas_baixa(dias, numeros=None, palavras=None) -> dict:
     return saida
 
 
+async def hora_baixa_cob(cob) -> datetime | None:
+    """Hora da última baixa da cobrança hoje (aba Baixadas da Agenda). None se não achar."""
+    try:
+        dref = data_ref(cob)
+        horas = await asyncio.wait_for(asyncio.to_thread(
+            horas_baixa, sorted({dref, hoje()}), None, cob.get("palavras")), 90)
+        return max(horas.values()) if horas else None
+    except Exception:
+        return None
+
+
+def _txt_hora(hora) -> str:
+    return f", baixa realizada às <b>{hora:%H:%M}</b>" if hora else ""
+
+
 def texto_baixa_atrasada(cob, dia: date, janela: str, descricoes, hora: datetime | None = None) -> str:
     quando = f"baixa realizada às <b>{hora:%H:%M}</b>" + (f" de {hora:%d/%m}" if hora.date() != dia else "") \
         if hora else f"baixada {janela}"
@@ -3060,7 +3075,8 @@ async def conferir_baixa(update: Update, context: ContextTypes.DEFAULT_TYPE):
             faltando.append((cob, ativs))
     if not faltando:
         await reagir(context.bot, msg, lk_agr_cfg().get("reacao", "👏"))
-        await msg.reply_text(texto_tudo_baixado(cobs, quem))
+        horas = [await hora_baixa_cob(c) for c in cobs]
+        await msg.reply_text(texto_tudo_baixado(cobs, quem, horas), parse_mode=ParseMode.HTML)
         return
     if dcfg().get("ativo", True):  # confia na equipe agora e confere depois, em silêncio
         for cob, _ in faltando:
@@ -3072,9 +3088,10 @@ async def conferir_baixa(update: Update, context: ContextTypes.DEFAULT_TYPE):
                  reply_to_message_id=msg.message_id)
 
 
-def texto_tudo_baixado(cobs, quem: str) -> str:
-    nomes = ", ".join(c["nome"] for c in cobs)
-    return f"✅ Conferi no Leankeep: tudo baixado!\n\n{nomes}\n\nValeu, {quem}!"
+def texto_tudo_baixado(cobs, quem: str, horas=None) -> str:
+    horas = horas or [None] * len(cobs)
+    linhas = [f"▫️ {esc(c['nome'])}" + (f" – baixa às {h:%H:%M}" if h else "") for c, h in zip(cobs, horas)]
+    return "✅ Conferi no Leankeep: tudo baixado!\n\n" + "\n".join(linhas) + f"\n\nValeu, {esc(quem)}!"
 
 
 def texto_faltam_baixas(quem: str, faltando) -> str:
@@ -3209,6 +3226,12 @@ async def mensagem_grupo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return  # mensagem do grupo do bar
     except Exception:
         log.exception("Erro nas rotinas do bar")
+    if no_fechamento(msg):
+        try:
+            if await fech_mensagem(update, context):
+                return  # resposta com a data do relógio
+        except Exception:
+            log.exception("Erro na conferência do relógio do fechamento")
     if msg.reply_to_message and (msg.photo or msg.text) and await ag_resposta(update, context):
         return  # foto ou leitura respondendo a um "Baixar no Leankeep"
     if no_topico_ocorrencias(msg) or no_topico_saida(msg):
@@ -3853,7 +3876,7 @@ async def botao_baixa(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not pend:
             await enviar(context.bot, chat,
                          f"✅ <b>{esc(cob['nome'])}</b>\n\n{_mencao_usuario(u)} confirmou a baixa.\n"
-                         f"Conferi no Leankeep: <b>tudo baixado!</b> Valeu!",
+                         f"Conferi no Leankeep: <b>tudo baixado</b>{_txt_hora(await hora_baixa_cob(cob))}. Valeu!",
                          message_thread_id=top, reply_to_message_id=q.message.message_id)
             return
         L = [f"⚠️ <b>{esc(cob['nome'])}</b>", "",
@@ -4398,6 +4421,95 @@ async def lembrete_relogio(context: ContextTypes.DEFAULT_TYPE):
     texto = rel_cfg().get("texto") or TEXTO_RELOGIO
     await enviar(context.bot, gid, texto.replace("{ano}", str(hoje().year)),
                  message_thread_id=CFG.get("fech_topico_id") or None)
+
+
+# --- conferência da data do relógio nas fotos do fechamento ---
+ARQ_FECH_PERG = DADOS / "fech_relogio.json"
+_FECH_ALBUNS: dict = {}
+
+
+def no_fechamento(msg) -> bool:
+    if not CFG.get("fech_grupo_chat_id") or str(msg.chat.id) != str(CFG["fech_grupo_chat_id"]):
+        return False
+    top = CFG.get("fech_topico_id") or 0
+    return not top or (msg.is_topic_message and msg.message_thread_id == top)
+
+
+def ler_data_relogio(txt: str):
+    """'10/12/2026 23:45' -> (date, (h, m) | None). Ano obrigatório (2 ou 4 dígitos)."""
+    import re
+    m = re.search(r"(\d{1,2})\s*[/.\-]\s*(\d{1,2})\s*[/.\-]\s*(\d{2,4})", txt or "")
+    if not m:
+        return None, None
+    d, mes, ano = int(m[1]), int(m[2]), int(m[3])
+    ano = ano + 2000 if ano < 100 else ano
+    try:
+        dia = date(ano, mes, d)
+    except ValueError:
+        return None, None
+    h = re.search(r"(\d{1,2})\s*[:h]\s*(\d{2})", txt[m.end():] + " " + txt[:m.start()])
+    hora = (int(h[1]), int(h[2])) if h and int(h[1]) < 24 and int(h[2]) < 60 else None
+    return dia, hora
+
+
+async def fech_mensagem(update, context) -> bool:
+    """Foto no fechamento: pede a data/hora do relógio. Resposta: compara com agora. True = tratou."""
+    msg = update.effective_message
+    pergs = ler(ARQ_FECH_PERG, {})
+    if msg.photo and rel_cfg().get("conferir_data", True):
+        g = msg.media_group_id
+        if g and g in _FECH_ALBUNS:
+            return False
+        if g:
+            _FECH_ALBUNS[g] = True
+        nome = msg.from_user.first_name if msg.from_user else ""
+        r = await msg.reply_text(
+            limpar_texto(f"📅 <b>Confira o relógio</b>, {esc(nome)}!\n"
+                         "<b>Responda esta mensagem</b> com a <b>data</b> (dia/mês/ano) que aparece no relógio "
+                         "da foto. Assim evitamos relógio com data errada, que tira pontos na auditoria.\n"
+                         f"Exemplo: <code>{datetime.now(FUSO):%d/%m/%Y}</code>"),
+            parse_mode=ParseMode.HTML, reply_markup=ForceReply(selective=True))
+        pergs[str(r.message_id)] = {"uid": msg.from_user.id if msg.from_user else None, "foto": msg.message_id,
+                                    "em": datetime.now(FUSO).isoformat()}
+        pergs = dict(list(pergs.items())[-60:])
+        gravar(ARQ_FECH_PERG, pergs)
+        return False  # a foto segue para o resto (ex.: baixa no Leankeep)
+    alvo = msg.reply_to_message
+    if not (msg.text and alvo and str(alvo.message_id) in pergs):
+        return False
+    dia, hm_ = ler_data_relogio(msg.text)
+    if not dia:
+        await msg.reply_text("Não entendi a data. Responda com dia, mês e ano, por exemplo: "
+                             f"{datetime.now(FUSO):%d/%m/%Y}")
+        return True
+    agora = datetime.now(FUSO)
+    quem = msg.from_user.first_name if msg.from_user else ""
+    # só a DATA importa (é o que a auditoria pontua). O fechamento passa da meia-noite: até as 3h vale ontem também.
+    certas = {agora.date()} | ({agora.date() - timedelta(days=1)} if agora.hour < 3 else set())
+    ok = dia in certas
+    mostrado = f"{dia:%d/%m/%Y}"
+    pergs.pop(str(alvo.message_id), None)
+    gravar(ARQ_FECH_PERG, pergs)
+    if ok:
+        await msg.reply_text(limpar_texto(f"✅ <b>Data do relógio certa</b>: {mostrado}. Valeu, {esc(quem)}!"),
+                             parse_mode=ParseMode.HTML)
+        return True
+    erros = [n for n, a, b in (("dia", dia.day, agora.day), ("mês", dia.month, agora.month),
+                               ("ano", dia.year, agora.year)) if a != b]
+    motivo = "errado: " + ", ".join(f"<b>{e}</b>" for e in erros) if erros else "a <b>data</b> está errada"
+    txt = (f"⚠️ <b>Relógio com a data errada!</b> 🚨\n"
+           f"O relógio mostra <b>{mostrado}</b>, mas hoje é <b>{agora:%d/%m/%Y}</b>: {motivo}.\n\n"
+           "Isso tira pontos na auditoria: <b>ajuste a data do relógio</b>, tire a foto de novo e avise a manutenção.")
+    await msg.reply_text(limpar_texto(txt), parse_mode=ParseMode.HTML)
+    if CFG.get("gestor_chat_id"):
+        try:
+            await context.bot.send_message(
+                CFG["gestor_chat_id"],
+                limpar_texto(f"⚠️ <b>Fechamento: relógio com data errada</b>\n{esc(quem)} informou {mostrado}; "
+                             f"hoje é {agora:%d/%m/%Y} ({motivo})."), parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+    return True
 
 
 async def cmd_testar_lembrete(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -5804,7 +5916,7 @@ async def executar_teste(context, chave, chat_id):
             await cobrar_manual(context, cob, 0 if chave.endswith("a") else 2)
     elif chave == "conf_ok":
         cobs = CFG.get("cobrancas", [])[:1]
-        await enviar(bot, CFG.get("grupo_chat_id"), esc(texto_tudo_baixado(cobs, "Fulano")))
+        await enviar(bot, CFG.get("grupo_chat_id"), texto_tudo_baixado(cobs, "Fulano"))
     elif chave == "conf_falta":
         cob = CFG["cobrancas"][0]
         await enviar(bot, CFG.get("grupo_chat_id"), texto_faltam_baixas("Fulano", [(cob, exemplo_ativs(cob))]))
