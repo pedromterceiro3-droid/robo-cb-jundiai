@@ -34,6 +34,8 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 from leankeep import Atividade, Leankeep
 import bar as BAR
 import nfs_bot as NFS
+import plano_bot as PLANO
+import menu_bot as MENU
 import todo as TODO
 import acsmart as ACS
 from tagme import Tagme
@@ -697,7 +699,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Seu ID: {user.id}\nModo: {MODO}\n\n"
         f"Gestor: /sou_gestor (no privado) e /configurar_topico (dentro do tópico)\n"
         f"Colaborador: envie /cadastrar Seu Nome Igual ao Leankeep\n"
-        f"Ver o que falta agora: /pendentes")
+        f"Ver o que falta agora: /pendentes\n"
+        f"Todos os comandos em botões: /menu")
 
 
 async def cmd_cadastrar(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -6314,6 +6317,8 @@ def montar_app(token: str) -> Application:
     BAR.registrar_handlers(app)
     NFS.setup(_sys.modules[__name__])
     NFS.registrar_handlers(app)
+    PLANO.setup(_sys.modules[__name__])
+    PLANO.registrar_handlers(app)
     TODO.setup(_sys.modules[__name__])
     TODO.registrar_handlers(app)
     ACS.setup(_sys.modules[__name__])
@@ -6381,6 +6386,8 @@ def montar_app(token: str) -> Application:
     app.add_handler(CommandHandler("cancelar", cmd_cancelar))
     app.add_handler(CallbackQueryHandler(botao_alerta, pattern=r"^al\|"))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, msg_privada))
+    MENU.setup(_sys.modules[__name__])
+    MENU.registrar_handlers(app)  # por último: aproveita todos os comandos acima
     return app
 
 
