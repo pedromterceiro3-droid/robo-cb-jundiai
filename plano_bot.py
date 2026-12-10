@@ -9,8 +9,9 @@
 from __future__ import annotations
 
 import asyncio
+import calendar
 import io
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 from telegram import ForceReply, InlineKeyboardButton as Bt, InlineKeyboardMarkup as Kb, Update
 from telegram.constants import ParseMode
@@ -191,13 +192,98 @@ async def receber_faturamento(update: Update, context: ContextTypes.DEFAULT_TYPE
     await gerar_e_enviar(m, context)
 
 
+# ------------------------------------------------------------------ consumo pelas leituras do Leankeep
+MEDIDORES = [  # (célula na aba Indiretos, palavras do plano no Leankeep, medidor da tabela do robô, unidade)
+    ("C31", "LEITURA DA AGUA", "Água (m³)", "m³"),
+    ("C60", "LEITURA DA ENERGIA", "Energia (kWh)", "kWh"),
+]
+CHAVES_VALOR = ("valorMedicao", "valorMedido", "valorMedida", "valor", "medicao", "valorInformado")
+
+
+def _valor_medicao(campos):
+    for c in campos or []:
+        if isinstance(c, dict):
+            for k in CHAVES_VALOR:
+                v = c.get(k)
+                if isinstance(v, (int, float)) and v > 1:
+                    return float(v)
+    return None
+
+
+def leituras_leankeep(mes: int, ano: int) -> dict:
+    """{célula: (consumo, info)} lendo as medições das atividades de leitura baixadas no mês
+    (do dia 1 até o dia 1 do mês seguinte). Roda em thread (chamadas ao Leankeep)."""
+    ini = date(ano, mes, 1)
+    fim = min(date(ano + (mes == 12), mes % 12 + 1, 1), datetime.now(B.FUSO).date())
+    dias_mes = calendar.monthrange(ano, mes)[1]
+    ativs = B.LK.baixadas(ini, fim, B.CFG.get("unidade"))
+    out = {}
+    for cel, plano, medidor, un in MEDIDORES:
+        lst = []
+        for a in ativs:
+            if plano not in B.normalizar(a.plano or "").upper():
+                continue
+            try:
+                v = _valor_medicao(B.LK.medicoes(a.tarefa_id or a.numero))
+            except Exception as e:
+                B.log.warning("Plano: medição da atividade %s falhou: %s", a.numero, e)
+                continue
+            d = B._dt(a.realizada or a.data)
+            if v and d:
+                lst.append((d.date(), v))
+        ref = None
+        u = B.ag_ultima_leitura(medidor)
+        if u and u.get("valor"):
+            try:
+                ref = B._num_br(str(u["valor"])) if isinstance(u["valor"], str) else float(u["valor"])
+            except Exception:
+                ref = None
+        r = P.consumo_por_leituras(lst, dias_mes, ref)
+        out[cel] = (r[0], f"{medidor.split(' (')[0]}: {f'{r[0]:,.0f}'.replace(',', '.')} {un} "
+                           f"({r[1]} de {len(lst)} leituras, {r[2][0]:%d/%m} a {r[3][0]:%d/%m})") if r else \
+            (None, f"{medidor.split(' (')[0]}: não achei leituras suficientes no Leankeep ({len(lst)}) – ficou o valor do mês anterior")
+    return out
+
+
+async def cmd_testar_leituras(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/testar_leituras [mês] – só leitura: mostra o consumo que o plano vai usar."""
+    m = update.effective_message
+    if not gestor(update.effective_user.id):
+        return
+    hoje = datetime.now(B.FUSO).date()
+    mes = int(context.args[0]) if context.args and context.args[0].isdigit() else (hoje.month - 2) % 12 + 1
+    ano = hoje.year if mes <= hoje.month else hoje.year - 1
+    aviso = await m.reply_text(f"⏳ Lendo as medições de {MESES_NOME[mes - 1]} no Leankeep…")
+    try:
+        r = await asyncio.wait_for(asyncio.to_thread(leituras_leankeep, mes, ano), 300)
+        txt = "\n".join(i for _, i in r.values())
+        if not any(v for v, _ in r.values()):
+            ativs = await asyncio.to_thread(B.LK.baixadas, date(ano, mes, 1), date(ano, mes, 3), B.CFG.get("unidade"))
+            a = next((x for x in ativs if "LEITURA DA AGUA" in B.normalizar(x.plano or "").upper()), None)
+            if a:
+                campos = await asyncio.to_thread(B.LK.medicoes, a.tarefa_id or a.numero)
+                txt += "\n\nCampos que o Leankeep devolveu: " + B.esc(str(
+                    [{k: v for k, v in c.items()} for c in campos][:2])[:900])
+        await aviso.edit_text(f"📏 Consumo de {MESES_NOME[mes - 1]}/{ano}\n{txt}")
+    except Exception as e:
+        await aviso.edit_text(f"Não consegui ler as medições: {e}")
+
+
 # ------------------------------------------------------------------ passo 4: gerar
 async def gerar_e_enviar(m, context):
     d = est()
     lm = _linhas_mes(d, d["mes"])
     classes = [(c[0], c[1]) for c in d["classes"]]
+    espera = await m.reply_text("⏳ Lendo as leituras de água e energia no Leankeep e montando o plano…")
     try:
-        bruto = await asyncio.to_thread(P.gerar, lm, d["mes"], d["ano"], classes, d.get("faturamento"))
+        cons = await asyncio.wait_for(asyncio.to_thread(leituras_leankeep, d["mes"], d["ano"]), 300)
+    except Exception as e:
+        B.log.warning("Plano: leituras do Leankeep falharam: %s", e)
+        cons = {}
+    info_cons = [i for _, i in cons.values()] or ["Consumos: não consegui ler o Leankeep – ficaram os do mês anterior"]
+    try:
+        bruto = await asyncio.to_thread(P.gerar, lm, d["mes"], d["ano"], classes, d.get("faturamento"),
+                                        P.MODELO, {c: v for c, (v, _) in cons.items()})
     except Exception as e:
         B.log.exception("Plano: erro ao gerar")
         await m.reply_text(f"Não consegui montar a planilha: {e}")
@@ -220,13 +306,17 @@ async def gerar_e_enviar(m, context):
           f"Faturamento: {brl(d['faturamento']) if d.get('faturamento') is not None else 'NÃO preenchido (item 1.1.4)'}"]
     if res["avisos"]:
         L += ["", "⚠️ Conferir:"] + [f"• {B.esc(a)}" for a in res["avisos"][:10]]
-    L += ["", "Abra no Excel e confira as linhas <b>Check</b> (devem dar 0) antes do upload. "
-              "Os consumos de água/gás/energia da aba Indiretos ainda vêm do mês anterior."]
+    L += ["", "📏 " + "\n📏 ".join(B.esc(i) for i in info_cons)]
+    L += ["", "Abra no Excel e confira as linhas <b>Check</b> (devem dar 0) antes do upload."]
     nome = f"Auxiliar_Plano_de_Manutenção_GIA_JUNDIAI_{nome_mes.upper()}.xlsx"
     novos = [i for i, c in enumerate(d["classes"]) if c[2] == "regra" and lm[i][12] == "4.15.1Manutenção"]
     kb = Kb([[Bt(f"🔎 Revisar {len(novos)} fornecedor(es) novo(s)", callback_data="pm|rv")]]) if novos else None
-    await m.reply_document(io.BytesIO(bruto), filename=nome, caption=B.limpar_texto("\n".join(L))[:1024],
-                           parse_mode=ParseMode.HTML, reply_markup=kb)
+    try:
+        await espera.delete()
+    except Exception:
+        pass
+    await m.reply_document(io.BytesIO(bruto), filename=nome, caption=f"📑 Plano de manutenção – {nome_mes}/{d['ano']}")
+    await m.reply_text(B.limpar_texto("\n".join(L))[:4000], parse_mode=ParseMode.HTML, reply_markup=kb)
     d["fase"] = "pronto"
     gravar(d)
 
@@ -293,6 +383,7 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def registrar_handlers(app):
     app.add_handler(CommandHandler(["plano_manutencao", "plano"], cmd_plano))
+    app.add_handler(CommandHandler("testar_leituras", cmd_testar_leituras))
     app.add_handler(CallbackQueryHandler(botao, pattern=r"^pm\|"))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.Document.ALL, receber_arquivo), group=2)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & filters.REPLY, receber_faturamento),

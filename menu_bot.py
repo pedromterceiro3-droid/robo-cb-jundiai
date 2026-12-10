@@ -60,6 +60,7 @@ SECOES = {
     ]),
     "fin": ("💼 Financeiro / Planilhas", [
         ("plano_manutencao", "📑 Plano de manutenção", None, False),
+        ("testar_leituras", "📏 Consumo água/energia", "De qual mês? (número, ex.: 11) – ou sem complemento = mês passado", True),
         ("nfstock", "🧾 Análise NF stock", None, False),
         ("todo", "✅ TO DO", None, False),
         ("todo_link", "🔗 Link do TO DO", None, False),

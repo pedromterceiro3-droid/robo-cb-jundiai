@@ -111,7 +111,7 @@ def aprender_de_plano(bruto: bytes, memoria: dict) -> int:
 
 # ------------------------------------------------------------------ geração
 def gerar(linhas_mes: list[tuple], mes: int, ano: int, classes: list[tuple[str, str]],
-          faturamento: float | None, modelo: Path = MODELO) -> bytes:
+          faturamento: float | None, modelo: Path = MODELO, consumos: dict | None = None) -> bytes:
     """Preenche o modelo: BD (A..V), mês/título, Classificação/Equipamento na ordem da Detalhamento
     (manutenção, depois frete, depois reinvestimento) e faturamento."""
     import openpyxl
@@ -130,7 +130,6 @@ def gerar(linhas_mes: list[tuple], mes: int, ano: int, classes: list[tuple[str, 
              + [k for k, r in enumerate(linhas_mes) if r[12] == "4.15.2Frete"]
              + [k for k, r in enumerate(linhas_mes) if r[12] == "5.2REINVESTIMENTOS"])
     rotulo = f"{MESES[mes - 1]}.{str(ano)[2:]}"
-    det["A3"] = rotulo
     for ws, nome in ((det, "Detalhamento"), (man, "Manutenção"), (ind, "Indiretos")):
         t = ws["A1"].value
         if isinstance(t, str):
@@ -149,12 +148,31 @@ def gerar(linhas_mes: list[tuple], mes: int, ano: int, classes: list[tuple[str, 
                     "\"4.15.2Frete\"),MATCH(_xlpm.n-_xlpm.m,BD!$Z$3:$Z$500,0),MATCH(_xlpm.n-_xlpm.m-COUNTIF("
                     "BD!$M$3:$M$500,\"4.15.2Frete\"),BD!$Y$3:$Y$500,0)))")
                 c.value = ArrayFormula(c.coordinate, novo) if isinstance(c.value, ArrayFormula) else novo
+    # coluna A (mês) em TODAS as linhas usadas – as somas da aba Manutenção filtram por ela
+    from copy import copy
+    for lin in range(3, 144):
+        usado = lin - 3 < len(ordem)
+        det.cell(lin, 1).value = rotulo if lin == 3 else ("=$A$3" if usado else None)
+        if usado and lin > 4:
+            for col in (1, 2, 3):
+                o, d = det.cell(4, col), det.cell(lin, col)
+                d.font, d.border, d.alignment, d.fill = copy(o.font), copy(o.border), copy(o.alignment), copy(o.fill)
+                d.number_format = o.number_format
+    if len(ordem) > 141:
+        raise ValueError(f"{len(ordem)} linhas de manutenção/frete/reinvestimento: o modelo só tem 141.")
+    # Indiretos C13 (FULL TECH) olhava só até a linha 38
+    c13 = ind["C13"].value
+    if isinstance(c13, str):
+        ind["C13"] = c13.replace("$38", "$143")
     for n, k in enumerate(ordem):
         cl, eq = classes[k]
         det.cell(3 + n, 2).value = cl
         det.cell(3 + n, 3).value = eq
     if faturamento is not None:
         ind["C8"] = faturamento
+    for cel, v in (consumos or {}).items():  # ex.: {"C31": água m³, "C60": energia kWh}
+        if v is not None:
+            ind[cel] = round(v, 2)
     wb.calculation.fullCalcOnLoad = True
     buf = io.BytesIO()
     wb.save(buf)
@@ -181,3 +199,34 @@ def memoria_inicial() -> dict:
         return json.loads(p.read_text(encoding="utf-8"))
     except Exception:
         return {}
+
+
+# ------------------------------------------------------------------ consumo pelas leituras do Leankeep
+def consumo_por_leituras(leituras, dias_mes: int, ref: float | None = None):
+    """leituras: [(date, valor)]. Corrige vírgula/dígito digitado errado (escala ×10, ×100…) usando a
+    referência (última leitura conhecida), descarta valores absurdos e fora de ordem e devolve
+    (consumo do mês proporcional aos dias, nº de leituras aproveitadas, primeira, última) ou None."""
+    from statistics import median
+    leituras = sorted((d, v) for d, v in leituras if v and v > 0)
+    if len(leituras) < 2:
+        return None
+    ref = ref or median(v for _, v in leituras)
+    fix = []
+    for d, v in leituras:
+        k = min((0.001, 0.01, 0.1, 1, 10, 100, 1000), key=lambda k: abs(v * k - ref) / ref)
+        w = v * k
+        if abs(w - ref) / ref < 0.2:
+            fix.append((d, w))
+    if len(fix) < 2:
+        return None
+    difs = [b[1] - a[1] for a, b in zip(fix, fix[1:]) if b[1] >= a[1]]
+    passo = median(difs) if difs else 0
+    bons = [fix[0]]
+    for d, w in fix[1:]:
+        dd = max((d - bons[-1][0]).days, 1)
+        if w >= bons[-1][1] and (passo == 0 or w - bons[-1][1] <= passo * dd * 4 + 1e-9):
+            bons.append((d, w))
+    span = (bons[-1][0] - bons[0][0]).days
+    if len(bons) < 2 or not span:
+        return None
+    return round((bons[-1][1] - bons[0][1]) * dias_mes / span, 2), len(bons), bons[0], bons[-1]
