@@ -4455,8 +4455,49 @@ def ler_data_relogio(txt: str):
     return dia, hora
 
 
+def _fech_kb(pid: str, agora: datetime) -> InlineKeyboardMarkup:
+    """4 datas parecidas, em ordem aleatória: a pessoa precisa OLHAR o relógio para escolher."""
+    import random
+    h = agora.date()
+    try:
+        ano_passado = h.replace(year=h.year - 1)
+    except ValueError:
+        ano_passado = h - timedelta(days=365)
+    datas = [h, h - timedelta(days=1), h + timedelta(days=1), ano_passado]
+    random.shuffle(datas)
+    bt = [InlineKeyboardButton(f"{d:%d/%m/%Y}", callback_data=f"fr|{pid}|{d:%Y%m%d}") for d in datas]
+    return InlineKeyboardMarkup([bt[:2], bt[2:],
+                                 [InlineKeyboardButton("✏️ Outra data", callback_data=f"fr|{pid}|outra")]])
+
+
+async def _fech_avaliar(dia: date, quem: str, responder, context) -> None:
+    """Compara a data do relógio com hoje e avisa (responder = função que manda a resposta no grupo)."""
+    agora = datetime.now(FUSO)
+    # só a DATA importa (é o que a auditoria pontua). O fechamento passa da meia-noite: até as 3h vale ontem também.
+    certas = {agora.date()} | ({agora.date() - timedelta(days=1)} if agora.hour < 3 else set())
+    mostrado = f"{dia:%d/%m/%Y}"
+    if dia in certas:
+        await responder(limpar_texto(f"✅ <b>Data do relógio certa</b>: {mostrado}. Valeu, {esc(quem)}!"))
+        return
+    erros = [n for n, a, b in (("dia", dia.day, agora.day), ("mês", dia.month, agora.month),
+                               ("ano", dia.year, agora.year)) if a != b]
+    motivo = "errado: " + ", ".join(f"<b>{e}</b>" for e in erros) if erros else "a <b>data</b> está errada"
+    await responder(limpar_texto(
+        f"⚠️ <b>Relógio com a data errada!</b> 🚨\n"
+        f"O relógio mostra <b>{mostrado}</b>, mas hoje é <b>{agora:%d/%m/%Y}</b>: {motivo}.\n\n"
+        "Isso tira pontos na auditoria: <b>ajuste a data do relógio</b>, tire a foto de novo e avise a manutenção."))
+    if CFG.get("gestor_chat_id"):
+        try:
+            await context.bot.send_message(
+                CFG["gestor_chat_id"],
+                limpar_texto(f"⚠️ <b>Fechamento: relógio com data errada</b>\n{esc(quem)} informou {mostrado}; "
+                             f"hoje é {agora:%d/%m/%Y} ({motivo})."), parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+
+
 async def fech_mensagem(update, context) -> bool:
-    """Foto no fechamento: pede a data/hora do relógio. Resposta: compara com agora. True = tratou."""
+    """Foto no fechamento: pergunta a data do relógio (botões ou resposta). True = tratou."""
     msg = update.effective_message
     pergs = ler(ARQ_FECH_PERG, {})
     if msg.photo and rel_cfg().get("conferir_data", True):
@@ -4466,53 +4507,76 @@ async def fech_mensagem(update, context) -> bool:
         if g:
             _FECH_ALBUNS[g] = True
         nome = msg.from_user.first_name if msg.from_user else ""
+        agora = datetime.now(FUSO)
+        pid = f"{msg.message_id}"
         r = await msg.reply_text(
             limpar_texto(f"📅 <b>Confira o relógio</b>, {esc(nome)}!\n"
-                         "<b>Responda esta mensagem</b> com a <b>data</b> (dia/mês/ano) que aparece no relógio "
-                         "da foto. Assim evitamos relógio com data errada, que tira pontos na auditoria.\n"
-                         f"Exemplo: <code>{datetime.now(FUSO):%d/%m/%Y}</code>"),
-            parse_mode=ParseMode.HTML, reply_markup=ForceReply(selective=True))
-        pergs[str(r.message_id)] = {"uid": msg.from_user.id if msg.from_user else None, "foto": msg.message_id,
-                                    "em": datetime.now(FUSO).isoformat()}
+                         "Qual <b>data</b> aparece no relógio da foto? <b>Toque na data igual à do relógio</b>.\n"
+                         "Se não estiver aqui, toque em ✏️ Outra data. Relógio com data errada tira pontos na auditoria."),
+            parse_mode=ParseMode.HTML, reply_markup=_fech_kb(pid, agora))
+        pergs[pid] = {"uid": msg.from_user.id if msg.from_user else None, "foto": msg.message_id,
+                      "botoes": r.message_id, "nome": nome, "em": agora.isoformat()}
         pergs = dict(list(pergs.items())[-60:])
         gravar(ARQ_FECH_PERG, pergs)
         return False  # a foto segue para o resto (ex.: baixa no Leankeep)
     alvo = msg.reply_to_message
-    if not (msg.text and alvo and str(alvo.message_id) in pergs):
+    if not (msg.text and alvo):
         return False
-    dia, hm_ = ler_data_relogio(msg.text)
+    pid = next((k for k, v in pergs.items() if v.get("pergunta") == alvo.message_id or k == str(alvo.message_id)),
+               None)
+    if not pid:
+        return False
+    dia, _ = ler_data_relogio(msg.text)
     if not dia:
         await msg.reply_text("Não entendi a data. Responda com dia, mês e ano, por exemplo: "
                              f"{datetime.now(FUSO):%d/%m/%Y}")
         return True
-    agora = datetime.now(FUSO)
-    quem = msg.from_user.first_name if msg.from_user else ""
-    # só a DATA importa (é o que a auditoria pontua). O fechamento passa da meia-noite: até as 3h vale ontem também.
-    certas = {agora.date()} | ({agora.date() - timedelta(days=1)} if agora.hour < 3 else set())
-    ok = dia in certas
-    mostrado = f"{dia:%d/%m/%Y}"
-    pergs.pop(str(alvo.message_id), None)
+    pergs.pop(pid, None)
     gravar(ARQ_FECH_PERG, pergs)
-    if ok:
-        await msg.reply_text(limpar_texto(f"✅ <b>Data do relógio certa</b>: {mostrado}. Valeu, {esc(quem)}!"),
-                             parse_mode=ParseMode.HTML)
-        return True
-    erros = [n for n, a, b in (("dia", dia.day, agora.day), ("mês", dia.month, agora.month),
-                               ("ano", dia.year, agora.year)) if a != b]
-    motivo = "errado: " + ", ".join(f"<b>{e}</b>" for e in erros) if erros else "a <b>data</b> está errada"
-    txt = (f"⚠️ <b>Relógio com a data errada!</b> 🚨\n"
-           f"O relógio mostra <b>{mostrado}</b>, mas hoje é <b>{agora:%d/%m/%Y}</b>: {motivo}.\n\n"
-           "Isso tira pontos na auditoria: <b>ajuste a data do relógio</b>, tire a foto de novo e avise a manutenção.")
-    await msg.reply_text(limpar_texto(txt), parse_mode=ParseMode.HTML)
-    if CFG.get("gestor_chat_id"):
+    quem = msg.from_user.first_name if msg.from_user else ""
+    await _fech_avaliar(dia, quem, lambda t: msg.reply_text(t, parse_mode=ParseMode.HTML), context)
+    return True
+
+
+async def fech_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    _, pid, escolha = q.data.split("|")
+    pergs = ler(ARQ_FECH_PERG, {})
+    p = pergs.get(pid)
+    if not p:
+        await q.answer("Essa conferência já foi respondida.", show_alert=True)
         try:
-            await context.bot.send_message(
-                CFG["gestor_chat_id"],
-                limpar_texto(f"⚠️ <b>Fechamento: relógio com data errada</b>\n{esc(quem)} informou {mostrado}; "
-                             f"hoje é {agora:%d/%m/%Y} ({motivo})."), parse_mode=ParseMode.HTML)
+            await q.edit_message_reply_markup(reply_markup=None)
         except Exception:
             pass
-    return True
+        return
+    gestor = str(q.from_user.id) == str(CFG.get("gestor_chat_id"))
+    if p.get("uid") and q.from_user.id != p["uid"] and not gestor:
+        await q.answer(f"Quem confere é {p.get('nome') or 'quem mandou a foto'} 🙂", show_alert=True)
+        return
+    await q.answer()
+    quem = q.from_user.first_name or ""
+    if escolha == "outra":
+        r = await q.message.reply_text(
+            limpar_texto(f"✏️ {esc(quem)}, <b>responda esta mensagem</b> com a data do relógio "
+                         f"(dia/mês/ano). Ex.: <code>{datetime.now(FUSO):%d/%m/%Y}</code>"),
+            parse_mode=ParseMode.HTML, reply_markup=ForceReply(selective=True))
+        p["pergunta"] = r.message_id
+        gravar(ARQ_FECH_PERG, pergs)
+        try:
+            await q.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        return
+    dia = datetime.strptime(escolha, "%Y%m%d").date()
+    pergs.pop(pid, None)
+    gravar(ARQ_FECH_PERG, pergs)
+    try:
+        await q.edit_message_text(limpar_texto(f"📅 {esc(quem)} conferiu o relógio: <b>{dia:%d/%m/%Y}</b>"),
+                                  parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
+    await _fech_avaliar(dia, quem, lambda t: q.message.reply_text(t, parse_mode=ParseMode.HTML), context)
 
 
 async def cmd_testar_lembrete(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -6331,6 +6395,7 @@ def montar_app(token: str) -> Application:
     ACB.registrar_handlers(app)
     from telegram.ext import TypeHandler
     app.add_handler(TypeHandler(Update, guardar_pessoa), group=-1)  # guarda nome/@ de quem fala com o robô
+    app.add_handler(CallbackQueryHandler(fech_botao, pattern=r"^fr\|"))
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("cadastrar", cmd_cadastrar))
     app.add_handler(CommandHandler("pendentes", cmd_pendentes))
