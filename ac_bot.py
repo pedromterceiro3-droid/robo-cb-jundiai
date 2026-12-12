@@ -299,7 +299,7 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not pode_operar(q.from_user.id, q.message.chat.id):
         await q.answer("Ligar/desligar o ar só pelo grupo do robô (no privado, só o gestor).", show_alert=True)
         return
-    if acao in ("tp", "tn"):  # pergunta "ajustar para 24°?"
+    if acao in ("tp", "tn"):  # pergunta "ajustar para 23°?"
         await botao_ajuste(q, context, acao, partes[2], ac)
         return
     volta_pedida = partes[4] if acao == "c" and len(partes) > 4 else (partes[3] if acao == "u" and len(partes) > 3 else "")
@@ -508,7 +508,20 @@ async def pedir(bot, ligar, lst, origem, chat, msg_id, texto, editar, temp=None,
 
 # ------------------------------------------------------------------ horários
 def horarios() -> list[dict]:
-    return B.ler(_arq("ac_horarios.json"), [])
+    hs = B.ler(_arq("ac_horarios.json"), [])
+    # 12/12 (pedido do Pedro): o "desligar todos" das 21:35 vale seg–qui; sex, sáb e dom passa para 22:05
+    mudou = False
+    for h in list(hs):
+        if h.get("hora") == "21:35" and not h.get("ligar") and not h.get("dias"):
+            h["dias"] = [0, 1, 2, 3]
+            if not any(x.get("hora") == "22:05" and not x.get("ligar") and x.get("filtro", "") == h.get("filtro", "")
+                       for x in hs):
+                hs.append({**h, "hora": "22:05", "dias": [4, 5, 6]})
+            mudou = True
+    if mudou:
+        hs.sort(key=lambda x: (x["hora"], x.get("filtro", "")))
+        B.gravar(_arq("ac_horarios.json"), hs)
+    return hs
 
 
 DIAS = ["seg", "ter", "qua", "qui", "sex", "sab", "dom"]
@@ -919,10 +932,12 @@ async def cmd_ac_teste_aviso(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 # ------------------------------------------------------------------ temperatura: alerta e ajuste
 def regras() -> dict:
-    r = {"limite": 25.0, "ajuste_min": 18.0, "ajuste_para": 24.0,
+    r = {"limite": 25.0, "ajuste_min": 18.0, "ajuste_para": 23.0,  # 12/12: sugestão passou de 24° para 23°
          # salas que podem ficar em 18° (pedido do Pedro, 08/12): não entram na pergunta do ajuste
          "ajuste_excecoes": ["DIRETORIA DE COMPRAS", "DELIVERY", "GERÊNCIA", "CAIXA", "PORCIONAMENTO"]}
     r.update(B.ler(_arq("ac_regras.json"), {}))
+    if float(r.get("ajuste_para") or 0) == 24.0:  # valor antigo guardado: agora é 23°
+        r["ajuste_para"] = 23.0
     return r
 
 
@@ -967,7 +982,7 @@ async def temperatura_tick(bot, ac, est):
     if voltou:
         await avisar(bot, f"Temperatura voltou a {AI._num(r['limite'])} ou menos ✅\n"
                           + ", ".join(B.esc(u["nome"]) for u in voltou))
-    # 2) ajuste muito baixo (ex.: 18°): pergunta se quer subir para 24°
+    # 2) ajuste muito baixo (ex.: 18°): pergunta se quer subir para 23°
     perg = est.get("perg_ajuste") or {}
     if perg.get("dia") != hoje:
         perg = {"dia": hoje, "ids": [], "grupos": {}}
@@ -1034,7 +1049,7 @@ async def botao_ajuste(q, context, acao, ref, ac):
 
 
 async def cmd_ac_regras(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/ac_limite 25  ·  /ac_ajuste 18 24"""
+    """/ac_limite 25  ·  /ac_ajuste 18 23"""
     msg = update.effective_message
     cmd = (msg.text or "").split()[0].split("@")[0].lower()
     r = regras()
@@ -1052,7 +1067,7 @@ async def cmd_ac_regras(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif cmd == "/ac_ajuste" and len(nums) >= 2:
         r["ajuste_min"], r["ajuste_para"] = nums[0], nums[1]
     elif nums:
-        await msg.reply_text("Use: /ac_limite 25   ou   /ac_ajuste 18 24")
+        await msg.reply_text("Use: /ac_limite 25   ou   /ac_ajuste 18 23")
         return
     if nums:
         B.gravar(_arq("ac_regras.json"), r)
@@ -1060,7 +1075,7 @@ async def cmd_ac_regras(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"{'✅ Salvo. ' if nums else ''}Regras do ar:\n"
         f"• Alerta quando um aparelho LIGADO passar de {AI._num(r['limite'])} no ambiente (/ac_limite 25)\n"
         f"• Pergunta se pode ajustar para {AI._num(r['ajuste_para'])} quando o ajuste estiver em "
-        f"{AI._num(r['ajuste_min'])} ou menos (/ac_ajuste 18 24)")
+        f"{AI._num(r['ajuste_min'])} ou menos (/ac_ajuste 18 23)")
 
 
 # ------------------------------------------------------------------ teste dos equipamentos
@@ -1186,13 +1201,18 @@ async def teste_tick(bot, ac, est):
 BLOQ_PADRAO = [  # pedido do Pedro (08/12): salões, recepção, bar e WC
     {"id": "manha", "inicio": "07:00", "fim": "11:00", "filtro": "JERI CANOA RECEPÇÃO BAR WC", "religar": False},
     # 09/12: passou para 14:30, com aviso 5 min antes (adiar / manter alguns / desligar agora), como o das 21:35
+    # 12/12: só de segunda a quinta (sexta, sábado e domingo a loja não fecha à tarde: ar fica livre)
     {"id": "tarde", "inicio": "14:30", "fim": "17:30", "filtro": "JERI CANOA RECEPÇÃO BAR WC", "religar": True,
-     "aviso": True},
+     "aviso": True, "dias": [0, 1, 2, 3]},
 ]
 
 
 def bloqueios() -> list[dict]:
-    return B.ler(_arq("ac_bloqueios.json"), BLOQ_PADRAO)
+    lst = B.ler(_arq("ac_bloqueios.json"), BLOQ_PADRAO)
+    for r in lst:  # configurações antigas guardadas sem dias: a tarde passa a valer só seg–qui
+        if r.get("id") == "tarde" and "dias" not in r:
+            r["dias"] = [0, 1, 2, 3]
+    return lst
 
 
 def _bloq_txt(r) -> str:
