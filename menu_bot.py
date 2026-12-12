@@ -69,6 +69,7 @@ SECOES = {
 
 # só funcionam DENTRO do grupo/tópico – no menu viram uma "cola"
 NO_GRUPO = [
+    ("/topicos", "no MEU privado: cria os tópicos por área (on/off)"),
     ("/configurar_topico", "tópico das cobranças do Leankeep"),
     ("/configurar_keepbot", "tópico do Keepbot"),
     ("/configurar_ocorrencias", "tópico das ocorrências"),

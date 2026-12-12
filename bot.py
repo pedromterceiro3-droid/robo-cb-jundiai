@@ -6309,10 +6309,13 @@ def main():
 
 def montar_app(token: str) -> Application:
     """Cria o robô com todos os comandos e botões (usado no PC e nas rodadas do GitHub)."""
-    app = (Application.builder().token(token)
-           .request(conexao()).get_updates_request(conexao(40)).build())
-    app.add_error_handler(erro_geral)
     import sys as _sys
+    import topicos as TOPICOS
+    TOPICOS.setup(_sys.modules[__name__])
+    robo = TOPICOS.BotComTopicos(token, request=conexao(), get_updates_request=conexao(40))
+    app = Application.builder().bot(robo).build()
+    app.add_error_handler(erro_geral)
+    TOPICOS.registrar_handlers(app)
     BAR.setup(_sys.modules[__name__])
     BAR.registrar_handlers(app)
     NFS.setup(_sys.modules[__name__])
