@@ -1685,6 +1685,11 @@ async def cmd_ac_painel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(f"Sem dados do ar agora: {e}")
         return
     txt, kb, assin = painel(ac)
+    if context.args and context.args[0].lower() in ("teste", "ver", "previa", "prévia"):
+        # só mostra uma cópia aqui, sem trocar o painel fixado no grupo
+        await msg.reply_text(B.limpar_texto(txt), parse_mode=ParseMode.HTML, reply_markup=kb)
+        await msg.reply_text("☝️ Prévia do painel. O painel fixado do grupo não mudou (ele se atualiza sozinho).")
+        return
     m = await context.bot.send_message(update.effective_chat.id, B.limpar_texto(txt), parse_mode=ParseMode.HTML,
                                        reply_markup=kb,
                                        **({"message_thread_id": msg.message_thread_id} if msg.is_topic_message else {}))
