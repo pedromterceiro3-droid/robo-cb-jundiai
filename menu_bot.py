@@ -43,6 +43,7 @@ SECOES = {
         ("ac", "❄️ Menu do ar", None, False),
         ("ac_conferencia", "📋 Aparelhos ligados", None, False),
         ("ac_auto", "🤖 Automático 23° / Livre", None, False),
+        ("ac_relatorio", "📊 Relatório do dia", "Qual dia? (ontem ou 12/12) – ou sem complemento = hoje até agora", True),
         ("ac_horario", "⏲️ Horários de desligar", None, False),
         ("ac_bloqueios", "⛔ Períodos desligados", None, False),
         ("ac_regras", "🌡️ Regras de temperatura", "Novo limite? (ex.: 25) – ou sem complemento para ver", True),

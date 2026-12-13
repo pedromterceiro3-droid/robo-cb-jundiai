@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import io
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from telegram import InlineKeyboardButton as Bt, InlineKeyboardMarkup as Kb, InputMediaPhoto, Update
 from telegram.constants import ParseMode
@@ -292,7 +292,7 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             B.gravar(_arq("ac_estado.json"), est)
         await q.answer()
         txt, kb = texto_auto(ac, B.ler(_arq("ac_estado.json"), {}))
-        await mostrar(txt, kb)
+        await tela(txt, kb)
         return
     if acao in ("pa", "pv"):  # abre uma área no painel / volta ao resumo
         est = B.ler(_arq("ac_estado.json"), {})
@@ -530,6 +530,11 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def pedir(bot, ligar, lst, origem, chat, msg_id, texto, editar, temp=None, acompanhar=True):
     import ac_local
+    if temp is None:
+        try:
+            rel_marcar_origem(lst, origem)
+        except Exception:
+            B.log.warning("AC: não marquei a origem do pedido no relatório", exc_info=True)
     try:
         p = await asyncio.to_thread(ac_local.novo_pedido, ligar, lst, origem, temp)
     except Exception as e:
@@ -799,6 +804,10 @@ async def vigiar(context: ContextTypes.DEFAULT_TYPE):
     await bloqueio_tick(bot, ac, est)
     await alertas_tick(bot, ac, est)
     await painel_tick(bot, ac, est)
+    try:
+        await rel_tick(bot, ac, est)
+    except Exception:
+        B.log.exception("AC: relatório falhou")
     B.gravar(_arq("ac_estado.json"), est)
 
 
@@ -1802,6 +1811,221 @@ async def cmd_ac_auto(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await msg.reply_text(B.limpar_texto(txt), parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
+# ------------------------------------------------------------------ relatório do dia (privado do gestor)
+# 13/12 (pedido do Pedro): quem ligou/desligou, tempo de uso de cada aparelho, média do ambiente dos salões
+# e um resumo no fim do dia (23:50), com a planilha detalhada.
+REL_HORA = "23:50"
+ORIGEM_NOME = {"auto": "Automático 23°", "horario": "Horários", "bloqueio": "Períodos desligados",
+               "teste": "Teste de equipamentos", "telegram": "Pessoas pelo Telegram",
+               "manual": "Na central / controle remoto"}
+
+
+def _rel_arq():
+    return _arq("ac_rel_dia.json")
+
+
+def rel_marcar_origem(lst, origem):
+    o = B.ler(_arq("ac_rel_origens.json"), {})
+    tipo = origem.split(":")[0]
+    if origem.startswith("horario:23:30"):
+        tipo = "varredura"
+    for u in lst:
+        o[str(u["id"])] = [tipo, time.time()]
+    agora = time.time()
+    o = {k: v for k, v in o.items() if agora - v[1] < 3600}
+    B.gravar(_arq("ac_rel_origens.json"), o)
+
+
+def _novo_dia(dia):
+    return {"dia": dia, "u": {}, "areas": {}, "mud": {}, "erros": {}, "est": {}, "ult_ts": None}
+
+
+def rel_tick_dados(ac, est):
+    """Chamado a cada leitura (~1 min): acumula tempo ligado, liga/desliga e temperaturas do dia."""
+    hj = _agora()
+    dia = hj.date().isoformat()
+    r = B.ler(_rel_arq(), None) or _novo_dia(dia)
+    if r.get("dia") != dia:
+        hist = B.ler(_arq("ac_rel_hist.json"), {})
+        hist[r["dia"]] = r
+        hist = dict(sorted(hist.items())[-31:])
+        B.gravar(_arq("ac_rel_hist.json"), hist)
+        r = _novo_dia(dia) | {"est": r.get("est", {})}
+    agora = time.time()
+    dt = agora - r["ult_ts"] if r.get("ult_ts") else 0
+    if dt > 300:  # ficou sem leitura (notebook parado etc.): não conta esse buraco
+        dt = 0
+    origens = B.ler(_arq("ac_rel_origens.json"), {})
+    aberto = auto_janela(hj)
+    por_area = {}
+    for u in ac["unidades"]:
+        k, lig = str(u["id"]), bool(u.get("ligado"))
+        x = r["u"].setdefault(k, {"nome": u["nome"], "area": AI.area(u["nome"]), "seg": 0, "liga": 0,
+                                  "desl": 0, "prim": None, "ult_off": None, "ts": 0, "tn": 0})
+        if lig and dt:
+            x["seg"] += dt
+            if u.get("temp") is not None:
+                x["ts"] += u["temp"]
+                x["tn"] += 1
+        antes = r["est"].get(k)
+        if antes is not None and antes != lig:
+            o = origens.get(k)
+            tipo = o[0] if o and agora - o[1] < 15 * 60 else "manual"
+            chave = ("liga" if lig else "desl")
+            x[chave] += 1
+            r["mud"][tipo] = r["mud"].get(tipo, 0) + 1
+            if lig and not x["prim"]:
+                x["prim"] = hj.strftime("%H:%M")
+            if not lig:
+                x["ult_off"] = hj.strftime("%H:%M")
+        elif antes is None and lig and not x["prim"]:
+            x["prim"] = hj.strftime("%H:%M")
+        r["est"][k] = lig
+        cod = str(u.get("erro", "0"))
+        if cod not in ("0", "") and k + cod not in r["erros"]:
+            r["erros"][k + cod] = {"nome": u["nome"], "cod": cod, "desde": hj.strftime("%H:%M")}
+        if aberto and u.get("temp") is not None:
+            por_area.setdefault(AI.area(u["nome"]), []).append(u["temp"])
+    for a, ts in por_area.items():
+        m = round(sum(ts) / len(ts) + 1e-9, 1)
+        z = r["areas"].setdefault(a, {"s": 0, "n": 0, "min": m, "max": m})
+        z["s"] += m
+        z["n"] += 1
+        z["min"], z["max"] = min(z["min"], m), max(z["max"], m)
+    r["ult_ts"] = agora
+    B.gravar(_rel_arq(), r)
+    return r
+
+
+def _h(seg):
+    m = int(seg // 60)
+    return f"{m // 60}h{m % 60:02d}"
+
+
+def texto_relatorio(r, titulo="Resumo do ar-condicionado") -> str:
+    dia = datetime.fromisoformat(r["dia"])
+    nomes_dia = ["seg", "ter", "qua", "qui", "sex", "sáb", "dom"]
+    us = list(r["u"].values())
+    total = sum(x["seg"] for x in us)
+    hist = B.ler(_arq("ac_rel_hist.json"), {})
+    ant = [sum(x["seg"] for x in h["u"].values()) for d, h in sorted(hist.items())[-7:] if d < r["dia"]]
+    L = [f"<b>📊 {titulo} – {nomes_dia[dia.weekday()]} {dia:%d/%m}</b>", "",
+         f"⏱️ <b>{total / 3600:.0f} h</b> de aparelho ligado no total"
+         + (f" (média dos últimos {len(ant)} dias: {sum(ant) / len(ant) / 3600:.0f} h)" if ant else "")]
+    L += ["", "<b>Por área</b> (horas ligado · ambiente médio com a loja aberta, mín–máx)"]
+    for a in AI.ORDEM:
+        xs = [x for x in us if x["area"] == a]
+        if not xs:
+            continue
+        z = r["areas"].get(a)
+        temp = (f" · {AI._num(z['s'] / z['n'])} ({AI._num(z['min'])}–{AI._num(z['max'])})" if z and z["n"] else "")
+        usados = sum(1 for x in xs if x["seg"] >= 60)
+        L.append(f"• <b>{CURTO_AREA.get(a, a)}</b>: {_h(sum(x['seg'] for x in xs))} · {usados}/{len(xs)} usados{temp}")
+    top = sorted(us, key=lambda x: -x["seg"])[:5]
+    if top and top[0]["seg"] > 0:
+        L += ["", "🔝 <b>Mais tempo ligados</b>: " + ", ".join(f"{B.esc(x['nome'])} {_h(x['seg'])}"
+                                                            for x in top if x["seg"] > 0)]
+    liga, desl = sum(x["liga"] for x in us), sum(x["desl"] for x in us)
+    L += ["", f"🔁 <b>{liga}</b> ligamentos e <b>{desl}</b> desligamentos"]
+    if r["mud"]:
+        nomes = dict(ORIGEM_NOME, varredura="Varredura das 23:30")
+        L.append("   " + " · ".join(f"{nomes.get(k, k)}: {v}" for k, v in
+                                    sorted(r["mud"].items(), key=lambda kv: -kv[1])))
+    if r["erros"]:
+        L += ["", "🔴 <b>Erros no dia</b>: " + ", ".join(f"{B.esc(e['nome'])} ({e['cod']}, desde {e['desde']})"
+                                                       for e in r["erros"].values())]
+    L += ["", "A planilha tem o detalhe de cada aparelho."]
+    return "\n".join(L)
+
+
+def planilha_relatorio(r) -> bytes:
+    import io as _io
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Aparelhos"
+    cab = ["Aparelho", "Área", "Horas ligado", "Ligou (vezes)", "Desligou (vezes)", "Primeira vez ligado",
+           "Último desligamento", "Ambiente médio ligado (°C)"]
+    ws.append(cab)
+    for c in ws[1]:
+        c.font = Font(bold=True, color="FFFFFF", name="Arial")
+        c.fill = PatternFill("solid", fgColor="1F4E78")
+    for x in sorted(r["u"].values(), key=lambda x: (AI.ORDEM.index(x["area"]) if x["area"] in AI.ORDEM else 99,
+                                                    x["nome"])):
+        ws.append([x["nome"], x["area"], round(x["seg"] / 3600, 2), x["liga"], x["desl"], x["prim"] or "",
+                   x["ult_off"] or "", round(x["ts"] / x["tn"], 1) if x["tn"] else None])
+    for col, w in zip("ABCDEFGH", (24, 20, 13, 13, 15, 18, 18, 24)):
+        ws.column_dimensions[col].width = w
+    ws2 = wb.create_sheet("Áreas")
+    ws2.append(["Área", "Horas ligado", "Ambiente médio (loja aberta)", "Mínimo", "Máximo"])
+    for c in ws2[1]:
+        c.font = Font(bold=True, name="Arial")
+    for a in AI.ORDEM:
+        xs = [x for x in r["u"].values() if x["area"] == a]
+        if not xs:
+            continue
+        z = r["areas"].get(a) or {}
+        ws2.append([a, round(sum(x["seg"] for x in xs) / 3600, 2),
+                    round(z["s"] / z["n"], 1) if z.get("n") else None,
+                    round(z["min"], 1) if z.get("n") else None, round(z["max"], 1) if z.get("n") else None])
+    ws2.column_dimensions["A"].width = 22
+    ws3 = wb.create_sheet("Quem ligou-desligou")
+    ws3.append(["Origem", "Mudanças"])
+    for k, v in sorted(r["mud"].items(), key=lambda kv: -kv[1]):
+        ws3.append([dict(ORIGEM_NOME, varredura="Varredura das 23:30").get(k, k), v])
+    ws3.column_dimensions["A"].width = 32
+    buf = _io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+async def enviar_relatorio(bot, r, chat, titulo="Resumo do ar-condicionado", thread=None):
+    kw = {"message_thread_id": thread} if thread else {}
+    await bot.send_message(chat, B.limpar_texto(texto_relatorio(r, titulo)), parse_mode=ParseMode.HTML, **kw)
+    await bot.send_document(chat, io.BytesIO(planilha_relatorio(r)), filename=f"ar_condicionado_{r['dia']}.xlsx",
+                            **kw)
+
+
+async def rel_tick(bot, ac, est):
+    r = rel_tick_dados(ac, est)
+    hj = _agora()
+    if hj.strftime("%H:%M") >= REL_HORA and est.get("rel_enviado") != r["dia"] and B.CFG.get("gestor_chat_id"):
+        est["rel_enviado"] = r["dia"]
+        try:
+            await enviar_relatorio(bot, r, B.CFG["gestor_chat_id"])
+        except Exception:
+            B.log.exception("AC: relatório do dia falhou")
+
+
+async def cmd_ac_relatorio(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/ac_relatorio = hoje até agora · /ac_relatorio ontem · /ac_relatorio 12/12"""
+    msg = update.effective_message
+    if not pode_mandar(update.effective_user.id):
+        await msg.reply_text("O relatório do ar é só para o gestor.")
+        return
+    arg = (context.args[0].lower() if context.args else "")
+    hj = _agora().date()
+    if arg in ("", "hoje"):
+        r, tit = B.ler(_rel_arq(), None), "Ar-condicionado hoje até agora"
+    else:
+        if arg == "ontem":
+            d = hj - timedelta(days=1)
+        else:
+            try:
+                dd, mm = map(int, arg.split("/")[:2])
+                d = date(hj.year if mm <= hj.month else hj.year - 1, mm, dd)
+            except Exception:
+                await msg.reply_text("Use: /ac_relatorio, /ac_relatorio ontem ou /ac_relatorio 12/12")
+                return
+        r, tit = B.ler(_arq("ac_rel_hist.json"), {}).get(d.isoformat()), "Resumo do ar-condicionado"
+    if not r or not r.get("u"):
+        await msg.reply_text("Ainda não tenho dados desse dia (o relatório começou a ser montado em 13/12).")
+        return
+    await enviar_relatorio(context.bot, r, update.effective_chat.id, tit,
+                           msg.message_thread_id if msg.is_topic_message else None)
+
+
 # ------------------------------------------------------------------ painel fixo (botões de todos os aparelhos)
 CURTO_AREA = {"Salão Jeri": "Jeri", "Salão Canoa": "Canoa", "Apoio e escritórios": "Apoio"}
 
@@ -2041,6 +2265,7 @@ def registrar_handlers(app):
     app.add_handler(CommandHandler(["ac", "ar"], cmd_ac))
     app.add_handler(CommandHandler("ac_horario", cmd_ac_horario))
     app.add_handler(CommandHandler(["ac_auto", "ac_automatico"], cmd_ac_auto))
+    app.add_handler(CommandHandler(["ac_relatorio", "ac_resumo"], cmd_ac_relatorio))
     app.add_handler(CommandHandler("ac_horarios", cmd_ac_horario))
     app.add_handler(CommandHandler("configurar_ac", cmd_configurar_ac))
     app.add_handler(CommandHandler(["ac_teste_aviso", "ac_testar_aviso"], cmd_ac_teste_aviso))
