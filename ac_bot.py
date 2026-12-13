@@ -230,6 +230,8 @@ def nome_alvo(quem: str, ac) -> str:
         return r["filtro"] if r else "aparelhos"
     if quem.startswith("a"):
         return AI.ORDEM[int(quem[1:])]
+    if quem.startswith("m"):
+        return ", ".join(_areas_mask(int(quem[1:]))) or "nenhuma área"
     x = next((x for x in ac["unidades"] if str(x["id"]) == quem), None)
     return x["nome"] if x else "aparelho"
 
@@ -263,6 +265,22 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             await q.edit_message_text(B.limpar_texto(texto), parse_mode=ParseMode.HTML, reply_markup=kb)
 
+    if acao in ("pa", "pv"):  # abre uma área no painel / volta ao resumo
+        est = B.ler(_arq("ac_estado.json"), {})
+        vista = int(partes[2]) if acao == "pa" else None
+        pn = est.get("painel") or {}
+        if pn.get("msg") == q.message.message_id:
+            pn.update(vista=vista, vista_em=time.time())
+            await painel_tick(context.bot, ac, est, forcar=True)
+            B.gravar(_arq("ac_estado.json"), est)
+        else:
+            txt, kb, _ = painel(ac, vista)
+            try:
+                await q.edit_message_text(B.limpar_texto(txt), parse_mode=ParseMode.HTML, reply_markup=kb)
+            except Exception:
+                pass
+        await q.answer()
+        return
     if acao == "pnr":
         est = B.ler(_arq("ac_estado.json"), {})
         if est.get("painel") and est["painel"].get("msg") == q.message.message_id:
@@ -386,15 +404,11 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await mostrar(f"🧪 Já tem um teste rodando (termina às {fim:%H:%M}).",
                           Kb([[Bt("☰ Menu do ar", callback_data="ac|menu")]]))
             return
-        linhas = [[Bt(f"🧪 Testar TODOS ({len(ac['unidades'])})", callback_data="ac|tc|all")]]
-        for i, a in enumerate(AI.ORDEM):
-            n = sum(1 for x in ac["unidades"] if AI.area(x["nome"]) == a)
-            if n:
-                linhas.append([Bt(f"🧪 {a} ({n})", callback_data=f"ac|tc|a{i}")])
-        linhas.append([Bt("☰ Menu do ar", callback_data="ac|menu")])
-        await mostrar(f"<b>Testar equipamentos</b>\nLiga os aparelhos em <b>{TESTE_TEMP:g}°</b> por "
-                      f"<b>{TESTE_MIN} min</b>, mede se a temperatura caiu e depois <b>volta cada um como estava</b> "
-                      "(ligado/desligado e temperatura).\n\nO que testar?", Kb(linhas))
+        await mostrar(*tela_teste(ac, 0))
+    elif acao == "tk":  # marca/desmarca uma área do teste
+        await q.answer()
+        mask = int(partes[2]) ^ (1 << int(partes[3]))
+        await mostrar(*tela_teste(ac, mask))
     elif acao == "tc":  # confirmar
         quem = partes[2]
         lst = _alvos_teste(ac, quem)
@@ -1116,10 +1130,43 @@ def em_teste(est) -> set:
     return ids
 
 
+def tela_teste(ac, mask: int):
+    """Escolha das áreas do teste: toque para marcar/desmarcar várias (☑️), depois "Testar"."""
+    linhas, lin = [], []
+    for i, a in enumerate(AI.ORDEM):
+        n = sum(1 for x in ac["unidades"] if AI.area(x["nome"]) == a)
+        if not n:
+            continue
+        marcado = mask & (1 << i)
+        lin.append(Bt(f"{'☑️' if marcado else '⬜'} {a.replace('Salão ', '')} ({n})",
+                      callback_data=f"ac|tk|{mask}|{i}"))
+        if len(lin) == 2:
+            linhas.append(lin)
+            lin = []
+    if lin:
+        linhas.append(lin)
+    sel = _alvos_teste(ac, f"m{mask}") if mask else []
+    if sel:
+        linhas.append([Bt(f"🧪 Testar os marcados ({len(sel)})", callback_data=f"ac|tc|m{mask}")])
+    linhas.append([Bt(f"🧪 Testar TODOS ({len(ac['unidades'])})", callback_data="ac|tc|all")])
+    linhas.append([Bt("☰ Menu do ar", callback_data="ac|menu")])
+    txt = (f"<b>Testar equipamentos</b>\nLiga os aparelhos em <b>{TESTE_TEMP:g}°</b> por <b>{TESTE_MIN} min</b>, "
+           "mede se a temperatura caiu e depois <b>volta cada um como estava</b> (ligado/desligado e temperatura)."
+           "\n\n<b>Quais áreas testar?</b> Toque para marcar uma ou várias (☑️) e depois em <b>Testar os marcados</b>.")
+    return txt, Kb(linhas)
+
+
+def _areas_mask(mask: int) -> list[str]:
+    return [a for i, a in enumerate(AI.ORDEM) if mask & (1 << i)]
+
+
 def _alvos_teste(ac, quem):
     u = ac["unidades"]
     if quem == "all":
         return list(u)
+    if quem.startswith("m"):
+        areas = _areas_mask(int(quem[1:]))
+        return [x for x in u if AI.area(x["nome"]) in areas]
     if quem.startswith("a"):
         return [x for x in u if AI.area(x["nome"]) == AI.ORDEM[int(quem[1:])]]
     return [x for x in u if str(x["id"]) == quem]
@@ -1545,23 +1592,42 @@ async def cmd_configurar_gerencia(update: Update, context: ContextTypes.DEFAULT_
 
 
 # ------------------------------------------------------------------ painel fixo (botões de todos os aparelhos)
-def painel(ac) -> tuple[str, Kb, str]:
-    """(texto, botões, assinatura). A assinatura muda quando algum aparelho liga/desliga/entra em erro."""
+CURTO_AREA = {"Salão Jeri": "Jeri", "Salão Canoa": "Canoa", "Apoio e escritórios": "Apoio"}
+
+
+def painel(ac, vista: int | None = None) -> tuple[str, Kb, str]:
+    """(texto, botões, assinatura). Resumo por área; tocando na área, o painel mostra os aparelhos dela.
+    A assinatura muda quando algum aparelho liga/desliga/entra em erro."""
     u = ac["unidades"]
     lig = sum(1 for x in u if x.get("ligado"))
-    err = sum(1 for x in u if str(x.get("erro", "0")) not in ("0", ""))
+    com_erro = [x for x in u if str(x.get("erro", "0")) not in ("0", "")]
     hora = _agora().strftime("%d/%m %H:%M")
-    txt = (f"<b>Painel do ar-condicionado</b>\n"
-           f"{lig} ligado(s) · {len(u) - lig} desligado(s)" + (f" · {err} com erro" if err else "")
-           + f"\nAtualizado {hora}\n\nToque no aparelho para ligar ou desligar.\n"
-           "Legenda: 🟢 ligado · ⚪ desligado · 🔴 com erro")
+    L = [f"<b>❄️ Painel do ar</b> · {hora}",
+         f"🟢 {lig} ligados · ⚪ {len(u) - lig} desligados" + (f" · 🔴 {len(com_erro)} com erro" if com_erro else "")]
+    if com_erro:
+        L.append("🔴 " + ", ".join(B.esc(x["nome"]) for x in com_erro[:6]))
     linhas = []
-    for i, a in enumerate(AI.ORDEM):
+    if vista is None:
+        L.append("\nToque na área para ver e ligar/desligar os aparelhos.")
+        lin = []
+        for i, a in enumerate(AI.ORDEM):
+            lst = [x for x in u if AI.area(x["nome"]) == a]
+            if not lst:
+                continue
+            on = sum(1 for x in lst if x.get("ligado"))
+            err = sum(1 for x in lst if x in com_erro)
+            ico = "🔴" if err else ("🟢" if on else "⚪")
+            lin.append(Bt(f"{ico} {CURTO_AREA.get(a, a)} {on}/{len(lst)}", callback_data=f"ac|pa|{i}"))
+            if len(lin) == 2:
+                linhas.append(lin)
+                lin = []
+        if lin:
+            linhas.append(lin)
+    else:
+        a = AI.ORDEM[vista]
         lst = sorted([x for x in u if AI.area(x["nome"]) == a], key=lambda x: x["nome"])
-        if not lst:
-            continue
         on = sum(1 for x in lst if x.get("ligado"))
-        linhas.append([Bt(f"▸ {a} ({on}/{len(lst)} ligados)", callback_data=f"ac|ar|{i}|pn")])
+        L.append(f"\n<b>{B.esc(a)}</b> ({on}/{len(lst)} ligados) · toque no aparelho para ligar ou desligar")
         lin = []
         for x in lst:
             lin.append(Bt(f"{_ico(x)} {x['nome'][:14]}", callback_data=f"ac|u|{x['id']}|pn"))
@@ -1570,19 +1636,28 @@ def painel(ac) -> tuple[str, Kb, str]:
                 lin = []
         if lin:
             linhas.append(lin)
-    linhas.append([Bt("🌡️ Temperatura", callback_data="ac|tm"), Bt("🔄 Atualizar", callback_data="ac|pnr"),
-                   Bt("☰ Menu", callback_data="ac|menu")])
-    linhas.append([Bt("🔓 Ligar fora do horário", callback_data="ac|lf"),
-                   Bt("🧪 Testar", callback_data="ac|tt")])
+        linhas.append([Bt("🟢 Ligar a área", callback_data=f"ac|c|1|a{vista}|pn"),
+                       Bt("⚪ Desligar a área", callback_data=f"ac|c|0|a{vista}|pn")])
+        linhas.append([Bt("⬅️ Voltar ao resumo", callback_data="ac|pv")])
+    linhas.append([Bt("🌡️ Temperatura", callback_data="ac|tm"), Bt("🧪 Testar", callback_data="ac|tt"),
+                   Bt("🔄", callback_data="ac|pnr")])
+    linhas.append([Bt("🔓 Ligar fora do horário", callback_data="ac|lf"), Bt("☰ Menu", callback_data="ac|menu")])
     assin = "|".join(f"{x['id']}:{int(bool(x.get('ligado')))}:{x.get('erro', '0')}" for x in sorted(u, key=lambda x: x["id"]))
-    return txt, Kb(linhas), assin
+    return "\n".join(L), Kb(linhas), f"{vista}|{assin}"
+
+
+def _vista_painel(pn) -> int | None:
+    """A área aberta no painel volta para o resumo depois de 3 min sem mexer."""
+    if pn and pn.get("vista") is not None and time.time() - pn.get("vista_em", 0) < 180:
+        return pn["vista"]
+    return None
 
 
 async def painel_tick(bot, ac, est, forcar=False):
     pn = est.get("painel")
     if not pn:
         return
-    txt, kb, assin = painel(ac)
+    txt, kb, assin = painel(ac, _vista_painel(pn))
     velho = time.time() - pn.get("em", 0) > 15 * 60
     if not forcar and assin == pn.get("assin") and not velho:
         return

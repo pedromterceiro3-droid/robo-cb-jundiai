@@ -61,7 +61,7 @@ def area_do_chamador() -> str:
                 if fn in ("enviar", "enviar_grupo", "_send_message"):
                     f = f.f_back
                     continue
-                if any(p in fn for p in PALAVRAS_TAGME):
+                if fn.startswith("tg_") or any(p in fn for p in PALAVRAS_TAGME):
                     return "tagme"
                 if fn.startswith("ac_"):
                     return "ar"
