@@ -109,7 +109,7 @@ def kb_menu():
                [Bt("🏷️ Por área", callback_data="ac|a"), Bt("🔎 Quem está ligado", callback_data="ac|cfn")],
                [Bt("⏰ Horários", callback_data="ac|h"), Bt("📷 Ver imagem", callback_data="ac|img")],
                [Bt("🔓 Ligar fora do horário programado", callback_data="ac|lf")],
-               [Bt("🧪 Testar equipamentos", callback_data="ac|tt")],
+               [Bt("🧪 Testar equipamentos", callback_data="ac|tt"), Bt("🤖 Automático 23°", callback_data="ac|au|v")],
                [Bt("Fechar", callback_data="ac|x")]])
 
 
@@ -119,7 +119,7 @@ def kb_principal():
                [Bt("🏷️ Por área", callback_data="ac|a"), Bt("⏰ Horários", callback_data="ac|h")],
                [Bt("🔎 Quem está ligado", callback_data="ac|cfn"), Bt("🔄 Atualizar", callback_data="ac|r")],
                [Bt("🔓 Ligar fora do horário programado", callback_data="ac|lf")],
-               [Bt("🧪 Testar equipamentos", callback_data="ac|tt")]])
+               [Bt("🧪 Testar equipamentos", callback_data="ac|tt"), Bt("🤖 Automático 23°", callback_data="ac|au|v")]])
 
 
 def legenda(ac) -> str:
@@ -265,6 +265,35 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             await q.edit_message_text(B.limpar_texto(texto), parse_mode=ParseMode.HTML, reply_markup=kb)
 
+    if acao == "au":  # controle automático 23°
+        op = partes[2]
+        if op in ("p1", "p3", "ph", "r", "on", "off"):
+            if not pode_mandar(q.from_user.id) and op in ("on", "off"):
+                await q.answer("Só o gestor liga/desliga o automático.", show_alert=True)
+                return
+            c = B.ler(_arq("ac_auto.json"), {})
+            if op in ("p1", "p3"):
+                c["pausa_ate"] = time.time() + 3600 * int(op[1])
+            elif op == "ph":  # livre até o desligamento da noite de hoje
+                hj = _agora()
+                h, m = map(int, _fim_noite(hj).split(":"))
+                c["pausa_ate"] = max(hj.replace(hour=h, minute=m, second=0).timestamp(), time.time() + 3600)
+            elif op == "r":
+                c.pop("pausa_ate", None)
+            else:
+                c["ligado"] = op == "on"
+            B.gravar(_arq("ac_auto.json"), c)
+            nome = getattr(q.from_user, "first_name", "") or ""
+            est = B.ler(_arq("ac_estado.json"), {})
+            _auto_log(est.setdefault("auto", {}), {"p1": "livre por 1 h", "p3": "livre por 3 h",
+                                                    "ph": "livre até fechar hoje", "r": "voltou ao automático",
+                                                    "on": "automático ligado", "off": "automático desligado"}[op]
+                      + f" por {nome}")
+            B.gravar(_arq("ac_estado.json"), est)
+        await q.answer()
+        txt, kb = texto_auto(ac, B.ler(_arq("ac_estado.json"), {}))
+        await mostrar(txt, kb)
+        return
     if acao in ("pa", "pv"):  # abre uma área no painel / volta ao resumo
         est = B.ler(_arq("ac_estado.json"), {})
         vista = int(partes[2]) if acao == "pa" else None
@@ -763,6 +792,10 @@ async def vigiar(context: ContextTypes.DEFAULT_TYPE):
     await conferencias_tick(bot, ac, est)
     await temperatura_tick(bot, ac, est)
     await teste_tick(bot, ac, est)
+    try:
+        await auto_tick(bot, ac, est)
+    except Exception:
+        B.log.exception("AC: controle automático falhou")
     await bloqueio_tick(bot, ac, est)
     await alertas_tick(bot, ac, est)
     await painel_tick(bot, ac, est)
@@ -1024,7 +1057,7 @@ async def temperatura_tick(bot, ac, est):
         perg = {"dia": hoje, "ids": [], "grupos": {}}
     baixos = [u for u in _ligados(ac) if u.get("alvo") is not None and u["alvo"] <= r["ajuste_min"]
               and str(u["id"]) not in perg["ids"] and not _nome_bate_frase(u["nome"], r.get("ajuste_excecoes"))
-              and str(u["id"]) not in testando]
+              and str(u["id"]) not in testando and not auto_gere(u, est)]
     if baixos:
         g = uuid4_curto()
         perg["grupos"][g] = [str(u["id"]) for u in baixos]
@@ -1591,6 +1624,184 @@ async def cmd_configurar_gerencia(update: Update, context: ContextTypes.DEFAULT_
     await msg.reply_text("\n".join(L))
 
 
+# ------------------------------------------------------------------ controle automático 23° (salões)
+# 13/12 (pedido do Pedro): com a loja aberta, segurar o AMBIENTE dos salões em ~23°:
+#  1) trava o ajuste dos aparelhos ligados em 23° (corrige quem colocar 18°);
+#  2) se a média do ambiente da área cair a 22,5° ou menos, desliga 1 aparelho (rodízio);
+#     se subir a 23,5° ou mais, religa 1 dos que o ROBÔ desligou.
+#  Proteções: cada aparelho fica no mínimo 15 min ligado/desligado; 1 ação por área a cada 10 min;
+#  sempre fica pelo menos 1 ligado na área; quem religar na mão um aparelho que o robô desligou
+#  tem 1 h de folga (o robô não mexe nele); teste de equipamentos e períodos desligados têm prioridade.
+AUTO_AREAS = ["Salão Jeri", "Salão Canoa", "Eventos", "Recepção", "Bar"]
+AUTO_PADRAO = {"ligado": True, "alvo": 23.0, "banda": 0.5, "min_ciclo": 15, "passo_min": 10,
+               "abre": "11:00", "folga_manual_min": 60}
+
+
+def auto_cfg() -> dict:
+    c = dict(AUTO_PADRAO)
+    c.update(B.ler(_arq("ac_auto.json"), {}))
+    return c
+
+
+def _fim_noite(hj) -> str:
+    """Hora do "desligar todos" da noite de hoje (21:35 seg–qui, 22:05 sex–dom...)."""
+    hs = [h["hora"] for h in horarios() if not h.get("ligar") and not h.get("filtro")
+          and (not h.get("dias") or hj.weekday() in h["dias"]) and "18:00" <= h["hora"] < "23:59"
+          and not h.get("silencioso")]
+    return min(hs) if hs else "22:00"
+
+
+def auto_janela(hj=None) -> bool:
+    """Loja aberta: da abertura até o desligamento da noite (os períodos desligados contam à parte)."""
+    hj = hj or _agora()
+    c = auto_cfg()
+    return c["abre"] <= hj.strftime("%H:%M") < _fim_noite(hj)
+
+
+def _bloqueado_agora(nome, ativos) -> bool:
+    return any(_bate(nome, r.get("filtro", "")) for r in ativos)
+
+
+def auto_gere(u, est, ativos=None, hj=None) -> bool:
+    """Este aparelho está sob o controle automático agora?"""
+    c = auto_cfg()
+    if not c.get("ligado") or (c.get("pausa_ate") and time.time() < c["pausa_ate"]):
+        return False
+    if AI.area(u["nome"]) not in AUTO_AREAS or not auto_janela(hj):
+        return False
+    if str(u["id"]) in em_teste(est):
+        return False
+    ativos = bloqueios_ativos() if ativos is None else ativos
+    return not _bloqueado_agora(u["nome"], ativos)
+
+
+def _auto_log(a, txt):
+    a.setdefault("log", []).append(f"{_agora():%d/%m %H:%M} {txt}")
+    a["log"] = a["log"][-40:]
+
+
+async def auto_tick(bot, ac, est):
+    c = auto_cfg()
+    a = est.setdefault("auto", {})
+    agora = time.time()
+    vis, off_robo, manual = a.setdefault("vis", {}), a.setdefault("off_robo", {}), a.setdefault("manual", {})
+    # acompanha há quanto tempo cada aparelho está ligado/desligado
+    for u in ac["unidades"]:
+        k, lig = str(u["id"]), bool(u.get("ligado"))
+        if k not in vis or vis[k][0] != lig:
+            if lig and k in off_robo and not a.get("ligando", {}).get(k):  # religaram na mão
+                manual[k] = agora + c["folga_manual_min"] * 60
+                off_robo.pop(k, None)
+                _auto_log(a, f"{u['nome']} religado na mão: folga de {c['folga_manual_min']} min")
+            vis[k] = [lig, agora]
+            a.get("ligando", {}).pop(k, None)
+    for k in [k for k, t in manual.items() if t < agora]:
+        manual.pop(k)
+    ativos = bloqueios_ativos()
+    hj = _agora()
+    if not auto_janela(hj):
+        off_robo.clear()  # loja fechada: o que o robô desligou fica desligado e sai do rodízio
+        return
+    if not c.get("ligado") or (c.get("pausa_ate") and agora < c["pausa_ate"]):
+        return
+    gerir = [u for u in ac["unidades"] if auto_gere(u, est, ativos, hj)]
+    if not gerir:
+        return
+    chat = destino()[0]
+    alvo, banda = float(c["alvo"]), float(c["banda"])
+    # 1) trava o ajuste em 23°
+    sp = a.setdefault("sp", {})
+    corrigir = [u for u in gerir if u.get("ligado") and u.get("alvo") is not None and abs(u["alvo"] - alvo) >= 0.5
+                and str(u["id"]) not in manual and agora - sp.get(str(u["id"]), 0) > 5 * 60]
+    if corrigir:
+        await pedir(bot, None, corrigir, "auto:ajuste", chat, None, "", False, temp=alvo, acompanhar=False)
+        for u in corrigir:
+            sp[str(u["id"])] = agora
+        _auto_log(a, "ajuste → " + AI._num(alvo) + ": " + ", ".join(
+            f"{u['nome']} (estava {AI._num(u.get('alvo'))})" for u in corrigir))
+    # 2) rodízio por área pela média do ambiente
+    ult = a.setdefault("ult_acao", {})
+    for area in AUTO_AREAS:
+        us = [u for u in gerir if AI.area(u["nome"]) == area]
+        temps = [u["temp"] for u in us if u.get("temp") is not None]
+        if not us or not temps or agora - ult.get(area, 0) < c["passo_min"] * 60:
+            continue
+        media = sum(temps) / len(temps)
+
+        def tempo_estado(u):
+            return agora - vis.get(str(u["id"]), [None, agora])[1]
+        livres = [u for u in us if str(u["id"]) not in manual and str(u.get("erro", "0")) in ("0", "")]
+        if media <= alvo - banda:
+            lig = [u for u in livres if u.get("ligado") and tempo_estado(u) >= c["min_ciclo"] * 60]
+            if lig and sum(1 for u in us if u.get("ligado")) > 1:
+                x = min(lig, key=lambda u: (u.get("temp") if u.get("temp") is not None else 99))
+                await pedir(bot, False, [x], "auto:rodizio", chat, None, "", False, acompanhar=False)
+                off_robo[str(x["id"])] = agora
+                ult[area] = agora
+                _auto_log(a, f"{area}: média {AI._num(media)} → desliguei {x['nome']}")
+        elif media >= alvo + banda:
+            des = [u for u in livres if not u.get("ligado") and str(u["id"]) in off_robo
+                   and tempo_estado(u) >= c["min_ciclo"] * 60]
+            if des:
+                x = min(des, key=lambda u: off_robo[str(u["id"])])
+                a.setdefault("ligando", {})[str(x["id"])] = True
+                await pedir(bot, True, [x], "auto:rodizio", chat, None, "", False, acompanhar=False)
+                off_robo.pop(str(x["id"]), None)
+                ult[area] = agora
+                _auto_log(a, f"{area}: média {AI._num(media)} → religuei {x['nome']}")
+
+
+def texto_auto(ac, est) -> tuple[str, Kb]:
+    c = auto_cfg()
+    a = est.get("auto") or {}
+    hj = _agora()
+    pausado = c.get("pausa_ate") and time.time() < c["pausa_ate"]
+    if not c.get("ligado"):
+        st = "⛔ desligado"
+    elif pausado:
+        st = f"⏸️ pausado até {datetime.fromtimestamp(c['pausa_ate'], B.FUSO):%H:%M}"
+    elif not auto_janela(hj):
+        st = f"🌙 fora do horário (age das {c['abre']} às {_fim_noite(hj)})"
+    else:
+        st = "✅ funcionando"
+    L = [f"<b>🤖 Controle automático {AI._num(c['alvo'])}</b> – {st}",
+         f"Ajuste travado em {AI._num(c['alvo'])}; rodízio entre {AI._num(c['alvo'] - c['banda'])} e "
+         f"{AI._num(c['alvo'] + c['banda'])} de ambiente.", ""]
+    ativos = bloqueios_ativos()
+    for area in AUTO_AREAS:
+        us = [u for u in ac["unidades"] if AI.area(u["nome"]) == area]
+        temps = [u["temp"] for u in us if u.get("temp") is not None]
+        if not us:
+            continue
+        on = sum(1 for u in us if u.get("ligado"))
+        rob = sum(1 for u in us if str(u["id"]) in (a.get("off_robo") or {}))
+        bl = " (período desligado)" if any(_bloqueado_agora(u["nome"], ativos) for u in us) else ""
+        L.append(f"• <b>{area}</b>: média {AI._num(sum(temps) / len(temps)) if temps else '—'} · {on}/{len(us)} "
+                 f"ligados" + (f" · {rob} em rodízio" if rob else "") + bl)
+    if a.get("log"):
+        L += ["", "<b>Últimas ações</b>"] + [B.esc(x) for x in a["log"][-8:]]
+    if pausado:
+        kb = [[Bt("▶️ Voltar ao automático agora", callback_data="ac|au|r")]]
+    else:
+        kb = [[Bt("🔓 Livre por 1 h", callback_data="ac|au|p1"), Bt("🔓 Livre por 3 h", callback_data="ac|au|p3")],
+              [Bt("🔓 Livre até fechar hoje", callback_data="ac|au|ph")]]
+    kb.append([Bt("⛔ Desligar o automático (de vez)" if c.get("ligado") else "✅ Ligar o automático",
+                  callback_data="ac|au|" + ("off" if c.get("ligado") else "on"))])
+    kb.append([Bt("🔄 Atualizar", callback_data="ac|au|v"), Bt("☰ Menu do ar", callback_data="ac|menu")])
+    return "\n".join(L), Kb(kb)
+
+
+async def cmd_ac_auto(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    try:
+        ac = await asyncio.to_thread(retrato)
+    except Exception as e:
+        await msg.reply_text(f"Sem dados do ar agora: {e}")
+        return
+    txt, kb = texto_auto(ac, B.ler(_arq("ac_estado.json"), {}))
+    await msg.reply_text(B.limpar_texto(txt), parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
 # ------------------------------------------------------------------ painel fixo (botões de todos os aparelhos)
 CURTO_AREA = {"Salão Jeri": "Jeri", "Salão Canoa": "Canoa", "Apoio e escritórios": "Apoio"}
 
@@ -1641,9 +1852,13 @@ def painel(ac, vista: int | None = None) -> tuple[str, Kb, str]:
         linhas.append([Bt("⬅️ Voltar ao resumo", callback_data="ac|pv")])
     linhas.append([Bt("🌡️ Temperatura", callback_data="ac|tm"), Bt("🧪 Testar", callback_data="ac|tt"),
                    Bt("🔄", callback_data="ac|pnr")])
+    c = auto_cfg()
+    livre = c.get("pausa_ate") and time.time() < c["pausa_ate"]
+    rot = ("🔓 Livre (auto 23° pausado)" if livre else "🤖 Auto 23° ligado") if c.get("ligado") else "🤖 Auto 23° desligado"
+    linhas.append([Bt(rot, callback_data="ac|au|v")])
     linhas.append([Bt("🔓 Ligar fora do horário", callback_data="ac|lf"), Bt("☰ Menu", callback_data="ac|menu")])
     assin = "|".join(f"{x['id']}:{int(bool(x.get('ligado')))}:{x.get('erro', '0')}" for x in sorted(u, key=lambda x: x["id"]))
-    return "\n".join(L), Kb(linhas), f"{vista}|{assin}"
+    return "\n".join(L), Kb(linhas), f"{vista}|{rot}|{assin}"
 
 
 def _vista_painel(pn) -> int | None:
@@ -1825,6 +2040,7 @@ async def cmd_configurar_ac(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def registrar_handlers(app):
     app.add_handler(CommandHandler(["ac", "ar"], cmd_ac))
     app.add_handler(CommandHandler("ac_horario", cmd_ac_horario))
+    app.add_handler(CommandHandler(["ac_auto", "ac_automatico"], cmd_ac_auto))
     app.add_handler(CommandHandler("ac_horarios", cmd_ac_horario))
     app.add_handler(CommandHandler("configurar_ac", cmd_configurar_ac))
     app.add_handler(CommandHandler(["ac_teste_aviso", "ac_testar_aviso"], cmd_ac_teste_aviso))
