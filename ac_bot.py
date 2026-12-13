@@ -518,6 +518,14 @@ def horarios() -> list[dict]:
                        for x in hs):
                 hs.append({**h, "hora": "22:05", "dias": [4, 5, 6]})
             mudou = True
+    # 13/12 (pedido do Pedro): varredura às 23:30 todo dia, desliga o que ficou esquecido, sem aviso antes
+    mig = B.ler(_arq("ac_migracoes.json"), {})
+    if not mig.get("varredura_2330"):
+        if not any(x.get("hora") == "23:30" and not x.get("ligar") and not x.get("filtro") for x in hs):
+            hs.append({"hora": "23:30", "ligar": False, "filtro": "", "dias": [], "silencioso": True})
+        mig["varredura_2330"] = True
+        B.gravar(_arq("ac_migracoes.json"), mig)
+        mudou = True
     if mudou:
         hs.sort(key=lambda x: (x["hora"], x.get("filtro", "")))
         B.gravar(_arq("ac_horarios.json"), hs)
@@ -812,8 +820,9 @@ async def horarios_tick(bot, ac, est):
             continue
         quem = it["filtro"] or "todos"
         lst = [u for u in ac["unidades"] if _bate(u["nome"], it["filtro"]) and bool(u.get("ligado")) != ligar]
-        # aviso antes de desligar
-        if not ligar and not it.get("avisado") and hj >= prazo - timedelta(minutes=AVISO_MIN()):
+        # aviso antes de desligar (a varredura "silenciosa" das 23:30 não avisa antes)
+        if not ligar and not h.get("silencioso") and not it.get("avisado") \
+                and hj >= prazo - timedelta(minutes=AVISO_MIN()):
             it["avisado"] = True
             if not lst:
                 it["feito"] = True
@@ -838,6 +847,14 @@ async def horarios_tick(bot, ac, est):
             elif mantidos:
                 await avisar(bot, f"{prazo:%H:%M}: nada desligado, os ligados foram mantidos: "
                                   + ", ".join(B.esc(u["nome"]) for u in mantidos))
+            continue
+        if h.get("silencioso"):
+            texto = (f"🌙 <b>Varredura das {prazo:%H:%M}</b>: desligando {len(lst)} esquecido(s): "
+                     + ", ".join(B.esc(u["nome"]) for u in lst[:15]))
+            m = await avisar(bot, texto)
+            chat, top = destino()
+            await pedir(bot, ligar, lst, f"horario:{h['hora']}", chat, m.message_id if m else None, texto,
+                        editar=False)
             continue
         texto = (f"⏰ <b>{'Ligamento' if ligar else 'Desligamento'} automático das {prazo:%H:%M}</b>: "
                  f"{'ligando' if ligar else 'desligando'} {len(lst)} aparelho(s) ({B.esc(quem)}).\n"
