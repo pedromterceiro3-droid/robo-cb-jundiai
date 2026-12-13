@@ -4761,7 +4761,8 @@ ARQ_TG_AVISO = DADOS / "tagme_aviso.json"
 
 
 async def tg_erro(bot, e):
-    """Avisa o gestor só na 1ª falha (e de novo se passar 6 h); a pausa do login não gera aviso.
+    """Avisa o gestor se a falha durar ~5 min (3+ leituras seguidas) e de novo se passar 6 h; a pausa do
+    login não gera aviso.
     O controle fica gravado em arquivo porque cada rodada do GitHub é um processo novo."""
     log.warning("Tagme: %s", e)
     import time as _t
@@ -4770,7 +4771,14 @@ async def tg_erro(bot, e):
         return
     st = ler(ARQ_TG_AVISO, {})
     agora = _t.time()
+    # 13/12: falha isolada (ex.: "Connection was reset" da internet da loja) não avisa; só se durar ~5 min
+    st.setdefault("primeira_falha", agora)
+    st["falhas"] = st.get("falhas", 0) + 1
+    if st["falhas"] < 3 or agora - st["primeira_falha"] < 5 * 60:
+        gravar(ARQ_TG_AVISO, st)
+        return
     if st.get("com_erro") and agora - st.get("avisado_em", 0) < 6 * 3600:
+        gravar(ARQ_TG_AVISO, st)
         return
     st.update({"com_erro": True, "avisado_em": agora})
     gravar(ARQ_TG_AVISO, st)
@@ -4785,6 +4793,8 @@ async def tg_erro(bot, e):
 async def tg_ok(bot):
     """Chamar depois de uma consulta que deu certo: avisa uma vez que a Tagme voltou."""
     st = ler(ARQ_TG_AVISO, {})
+    if st.get("falhas") and not st.get("com_erro"):
+        gravar(ARQ_TG_AVISO, {"com_erro": False})
     if st.get("com_erro"):
         gravar(ARQ_TG_AVISO, {"com_erro": False})
         await enviar(bot, CFG.get("gestor_chat_id"), "✅ A consulta da Tagme voltou a funcionar.")
