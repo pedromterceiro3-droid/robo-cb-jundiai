@@ -1157,9 +1157,9 @@ async def cmd_ac_regras(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ------------------------------------------------------------------ teste dos equipamentos
-TESTE_MIN = 15
+TESTE_MIN = 30  # 14/12: 15 min era pouco para as máquinas gelarem
 TESTE_TEMP = 18.0
-TESTE_QUEDA_OK = 1.0   # caiu pelo menos isso em 15 min = está gelando
+TESTE_QUEDA_OK = 1.0   # caiu pelo menos isso no teste = está gelando
 
 
 def em_teste(est) -> set:
