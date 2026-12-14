@@ -35,6 +35,7 @@ from leankeep import Atividade, Leankeep
 import bar as BAR
 import nfs_bot as NFS
 import plano_bot as PLANO
+import batidao_bot as BATIDAO
 import menu_bot as MENU
 import todo as TODO
 import acsmart as ACS
@@ -1532,7 +1533,7 @@ async def oc_abrir_por_resposta(bot, dados: dict, msg, alvo, quem: str):
     await oc_registrar(bot, dados, item)
 
 
-async def oc_registrar(bot, dados: dict, item: dict) -> str:
+async def oc_registrar(bot, dados: dict, item: dict, oferecer: bool = True) -> str:
     """Dá número à ocorrência, grava e confirma (no Keepbot ou respondendo a própria foto)."""
     dados["seq"] += 1
     num = str(dados["seq"])
@@ -1563,7 +1564,8 @@ async def oc_registrar(bot, dados: dict, item: dict) -> str:
         dados = oc_dados()
         dados["itens"][num]["msg_robo"] = r.message_id
         gravar(ARQ_OCORR, dados)
-    await lk_oferecer(bot, num)
+    if oferecer:
+        await lk_oferecer(bot, num)
     return num
 
 
@@ -1641,6 +1643,7 @@ async def lk_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.edit_message_reply_markup(None)
         except Exception:
             pass
+        await BATIDAO.depois_leankeep(context.bot, num)  # lote do batidão: segue para a próxima foto
         return
     if o.get("leankeep") and not str(o["leankeep"].get("numero", "")).startswith("SALVA") and passo in ("g", "s"):
         await q.answer(f"Já registrada no Leankeep: {o['leankeep'].get('numero')}", show_alert=True)
@@ -1693,13 +1696,13 @@ async def lk_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif sit["atual"]:
             a = sit["atual"]
             linha = f"• Auditoria: <b>{esc(a['nome'])}</b> ({_dm(a['data'])}, nº {a['id']})"
-            bts = [[InlineKeyboardButton(f"✅ Registrar na {a['nome']}", callback_data=f"lk|s|{num}|{gid}|{aid}|{pr}|A")],
-                   [InlineKeyboardButton("Registrar avulsa (fora da auditoria)", callback_data=f"lk|s|{num}|{gid}|{aid}|{pr}|0")]]
+            bts = [[InlineKeyboardButton(f"🔎 Batidão: registrar na {a['nome']}", callback_data=f"lk|s|{num}|{gid}|{aid}|{pr}|A")],
+                   [InlineKeyboardButton("📌 Ocorrência avulsa (fora do batidão)", callback_data=f"lk|s|{num}|{gid}|{aid}|{pr}|0")]]
         else:
             linha = f"• Auditoria: <i>ainda não há uma desta semana</i>"
-            bts = [[InlineKeyboardButton(f"🆕 Abrir {sit['proximo']} e registrar nela",
+            bts = [[InlineKeyboardButton(f"🔎 Batidão: abrir a {sit['proximo']} e registrar nela",
                                          callback_data=f"lk|s|{num}|{gid}|{aid}|{pr}|N")],
-                   [InlineKeyboardButton("Registrar avulsa (fora da auditoria)", callback_data=f"lk|s|{num}|{gid}|{aid}|{pr}|0")]]
+                   [InlineKeyboardButton("📌 Ocorrência avulsa (fora do batidão)", callback_data=f"lk|s|{num}|{gid}|{aid}|{pr}|0")]]
         await mostrar(resumo + "\n" + linha, _kb_lk(bts, num))
     elif passo == "s":
         gid, aid, pr = p[3], p[4], p[5]
@@ -1770,6 +1773,7 @@ async def lk_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         if aviso_foto else ""),
                      reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
                          "🔧 Dar seguimento", callback_data=f"sg|m|{num}")]]))
+        await BATIDAO.depois_leankeep(context.bot, num)  # lote do batidão: próxima foto
 
 
 # =====================================================================
@@ -6408,6 +6412,8 @@ def montar_app(token: str) -> Application:
     NFS.registrar_handlers(app)
     PLANO.setup(_sys.modules[__name__])
     PLANO.registrar_handlers(app)
+    BATIDAO.setup(_sys.modules[__name__])
+    BATIDAO.registrar_handlers(app)
     TODO.setup(_sys.modules[__name__])
     TODO.registrar_handlers(app)
     ACS.setup(_sys.modules[__name__])
