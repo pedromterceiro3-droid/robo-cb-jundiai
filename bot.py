@@ -4282,7 +4282,8 @@ async def relatorio_semanal_continuar(context) -> bool:
     kb = InlineKeyboardMarkup([[InlineKeyboardButton(f"🔄 Relatório atualizado (últimos {dias} dias)",
                                                      callback_data="rs|atual")]])
     for chat, top in p.get("destinos") or [[p.get("chat"), None]]:
-        alvo, top = (TESTE.get(), None) if TESTE.get() else (chat, top)
+      alvo, top = (TESTE.get(), None) if TESTE.get() else (chat, top)
+      try:  # 14/12: um destino com problema não impede os outros (ex.: tópico do grupo da manutenção)
         try:  # as duas imagens juntas (álbum): barras + pizzas
             await context.bot.send_media_group(alvo, [
                 InputMediaPhoto(png, caption=limpar_texto("\n".join(leg))[:1024], parse_mode=ParseMode.HTML),
@@ -4295,6 +4296,8 @@ async def relatorio_semanal_continuar(context) -> bool:
         # álbum não aceita botão: o botão vem numa mensagem curta logo abaixo
         await enviar(context.bot, alvo, "Quer os números mais recentes? Toque abaixo 👇", reply_markup=kb,
                      message_thread_id=top)
+      except Exception:
+        log.exception("Relatório semanal: não consegui mandar para %s (tópico %s)", chat, top)
     # planilha: só por email (se o email não estiver configurado, vai no seu privado)
     nome = f"Analise Leankeep {c.get('unidade', 'CB JUNDIAÍ')} {inicio:%d-%m} a {fim:%d-%m-%Y}.xlsx"
     ecfg = _email_cfg()
@@ -4358,8 +4361,12 @@ async def cmd_relatorio(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if MODO != "leankeep":
         await update.effective_message.reply_text("O relatório precisa do acesso ao Leankeep.")
         return
-    a = context.args or []
+    a = list(context.args or [])
     h = hoje()
+    # "/relatorio grupo": manda também no tópico do Leankeep do grupo da manutenção (como na segunda)
+    no_grupo = bool(a) and normalizar(a[-1]).startswith("GRUPO")
+    if no_grupo:
+        a = a[:-1]
     try:
         if a and normalizar(a[0]).startswith("ATUAL"):
             ini, fim = h - timedelta(days=h.weekday()), h
@@ -4371,12 +4378,17 @@ async def cmd_relatorio(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             ini, fim = semana_anterior()
     except Exception:
-        await update.effective_message.reply_text("Use assim: /relatorio  ·  /relatorio atual  ·  /relatorio 01/11 30/11")
+        await update.effective_message.reply_text("Use assim: /relatorio  ·  /relatorio atual  ·  /relatorio 01/11 30/11"
+                                                  "  (acrescente  grupo  no fim para mandar também no grupo)")
         return
     await update.effective_message.reply_text(
         f"⏳ Pedi ao Leankeep o relatório de {ini:%d/%m} a {fim:%d/%m}. Assim que ficar pronto "
-        f"(costuma levar poucos minutos) eu mando a imagem e a planilha aqui.")
+        f"(costuma levar poucos minutos) eu mando a imagem e a planilha "
+        + ("aqui e no tópico do Leankeep do grupo." if no_grupo else "aqui."))
     m = update.effective_message
+    if no_grupo:
+        await relatorio_semanal_pedir(context, ini, fim)  # privado + tópico do grupo (destinos de segunda)
+        return
     await relatorio_semanal_pedir(context, ini, fim, chat=update.effective_chat.id,
                                   topico=m.message_thread_id if m.is_topic_message else None)
 

@@ -36,7 +36,7 @@ SECOES = {
         ("excluir", "🗑️ Excluir ocorrência", "Número da ocorrência para excluir?", False),
         ("reativar", "♻️ Reativar ocorrência", "Número da ocorrência para reativar?", False),
         ("registrar_leankeep", "📤 Registrar no Leankeep", "Número da ocorrência?", False),
-        ("relatorio", "📊 Relatório", "Qual período? (responda: atual, ou deixe sem = semana passada)", True),
+        ("relatorio", "📊 Relatório", "Qual período? (atual, 01/11 30/11; acrescente grupo para mandar também no grupo) – ou sem complemento = semana passada", True),
         ("relatorio_email", "📧 Relatório por e-mail", None, False),
     ]),
     "ac": ("❄️ Ar-condicionado", [

@@ -115,6 +115,27 @@ def esquecer(thread_id):
 class BotComTopicos(ExtBot):
     """Põe no tópico certo tudo que o robô manda por conta própria ao privado do gestor."""
 
+    async def send_media_group(self, chat_id, media, *args, **kw):
+        """Álbum (ex.: gráficos do relatório do Leankeep) não passa pelo _send_message: trata aqui."""
+        g = B.CFG.get("gestor_chat_id") if B else None
+        if (g and str(chat_id) == str(g) and not kw.get("message_thread_id") and not kw.get("reply_to_message_id")
+                and not kw.get("reply_parameters") and ligado()):
+            try:
+                t = await thread_de(self, area_do_chamador())
+                if t:
+                    kw["message_thread_id"] = t
+            except Exception:
+                B.log.warning("Tópicos: não consegui escolher o tópico do álbum", exc_info=True)
+        try:
+            return await super().send_media_group(chat_id, media, *args, **kw)
+        except BadRequest as e:
+            t = kw.get("message_thread_id")
+            if t and ("thread" in str(e).lower() or "topic" in str(e).lower()):
+                esquecer(t)
+                kw.pop("message_thread_id", None)
+                return await super().send_media_group(chat_id, media, *args, **kw)
+            raise
+
     async def _send_message(self, endpoint, data, *args, **kw):
         thread = None
         try:
