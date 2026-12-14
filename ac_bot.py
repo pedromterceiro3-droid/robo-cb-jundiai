@@ -103,6 +103,63 @@ def _ico(u):
 
 
 # ------------------------------------------------------------------ telas
+# ------------------------------------------------------------------ modo LIVRE (14/12, pedido do Pedro)
+# Suspende TODAS as automações do ar (horários, períodos desligados, varredura, automático 23°, alertas e
+# conferências): os aparelhos ficam livres para qualquer mudança. Registra quem autorizou. Ao tocar em
+# "Automático", tudo volta como estava configurado.
+def livre() -> dict:
+    return B.ler(_arq("ac_livre.json"), {}) if B else {}
+
+
+def livre_ativo() -> bool:
+    return bool(livre().get("ativo"))
+
+
+def _botao_livre():
+    if livre_ativo():
+        return Bt("🤖 AUTOMÁTICO (voltar às regras)", callback_data="ac|lv|0")
+    return Bt("🔓 LIVRE (suspender o robô)", callback_data="ac|lv|1")
+
+
+def texto_livre() -> str:
+    lv = livre()
+    if not lv.get("ativo"):
+        return ""
+    return (f"🔓 <b>MODO LIVRE</b> desde {B.esc(lv.get('desde_txt', '?'))}, autorizado por "
+            f"<b>{B.esc(lv.get('por', '?'))}</b>: o robô não liga, não desliga e não ajusta nada sozinho "
+            "(só a varredura das 23:30).")
+
+
+async def mudar_livre(bot, ligar: bool, quem: str, uid) -> str:
+    lv = livre()
+    agora = _agora()
+    hist = lv.get("hist", [])[-30:]
+    if ligar:
+        lv = {"ativo": True, "por": quem, "uid": uid, "desde": agora.isoformat(),
+              "desde_txt": agora.strftime("%d/%m %H:%M"), "hist": hist + [f"{agora:%d/%m %H:%M} LIVRE por {quem}"]}
+        txt = (f"🔓 <b>Ar-condicionado em MODO LIVRE</b>\nAutorizado por <b>{B.esc(quem)}</b> às {agora:%H:%M}.\n"
+               "Horários, períodos desligados, automático 23° e alertas estão suspensos: os aparelhos "
+               "ficam livres para qualquer mudança.\n🌙 A varredura das 23:30 continua valendo (segurança).\n"
+               "Para voltar às regras: menu do ar → 🤖 AUTOMÁTICO.")
+    else:
+        dur = ""
+        if lv.get("desde"):
+            m = int((agora - datetime.fromisoformat(lv["desde"])).total_seconds() // 60)
+            dur = f" (o livre durou {m // 60}h{m % 60:02d}, autorizado por {lv.get('por', '?')})"
+        lv = {"ativo": False, "hist": hist + [f"{agora:%d/%m %H:%M} AUTOMÁTICO por {quem}"]}
+        txt = (f"🤖 <b>Ar-condicionado de volta ao AUTOMÁTICO</b>\nPor <b>{B.esc(quem)}</b> às {agora:%H:%M}"
+               f"{B.esc(dur)}.\nHorários, períodos desligados, varredura, automático 23° e alertas voltaram a valer.")
+    B.gravar(_arq("ac_livre.json"), lv)
+    try:
+        await avisar(bot, txt)
+        g = B.CFG.get("gestor_chat_id")
+        if g and str(g) != str(destino()[0]):
+            await bot.send_message(g, B.limpar_texto(txt), parse_mode=ParseMode.HTML)
+    except Exception:
+        B.log.warning("AC: aviso do modo livre falhou", exc_info=True)
+    return txt
+
+
 def kb_menu():
     return Kb([[Bt("🔌 Ligar / desligar um aparelho", callback_data="ac|m")],
                [Bt("🌡️ Ajustar temperatura", callback_data="ac|tm")],
@@ -110,6 +167,7 @@ def kb_menu():
                [Bt("⏰ Horários", callback_data="ac|h"), Bt("📷 Ver imagem", callback_data="ac|img")],
                [Bt("🔓 Ligar fora do horário programado", callback_data="ac|lf")],
                [Bt("🧪 Testar equipamentos", callback_data="ac|tt"), Bt("🤖 Automático 23°", callback_data="ac|au|v")],
+               [_botao_livre()],
                [Bt("Fechar", callback_data="ac|x")]])
 
 
@@ -119,7 +177,8 @@ def kb_principal():
                [Bt("🏷️ Por área", callback_data="ac|a"), Bt("⏰ Horários", callback_data="ac|h")],
                [Bt("🔎 Quem está ligado", callback_data="ac|cfn"), Bt("🔄 Atualizar", callback_data="ac|r")],
                [Bt("🔓 Ligar fora do horário programado", callback_data="ac|lf")],
-               [Bt("🧪 Testar equipamentos", callback_data="ac|tt"), Bt("🤖 Automático 23°", callback_data="ac|au|v")]])
+               [Bt("🧪 Testar equipamentos", callback_data="ac|tt"), Bt("🤖 Automático 23°", callback_data="ac|au|v")],
+               [_botao_livre()]])
 
 
 def legenda(ac) -> str:
@@ -265,6 +324,32 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             await q.edit_message_text(B.limpar_texto(texto), parse_mode=ParseMode.HTML, reply_markup=kb)
 
+    if acao == "lv":  # modo LIVRE global (1 = suspender o robô, 0 = voltar ao automático)
+        quer = partes[2] == "1"
+        if not pode_operar(q.from_user.id, q.message.chat.id):
+            await q.answer("Sem permissão para mudar o ar aqui.", show_alert=True)
+            return
+        nome = (getattr(q.from_user, "full_name", None) or getattr(q.from_user, "first_name", "") or "alguém")
+        if len(partes) < 4:  # confirmação
+            await q.answer()
+            if quer:
+                txt = ("🔓 <b>Modo LIVRE</b>\nSuspende as automações do ar: horários, períodos desligados, "
+                       "automático 23° e alertas. Os aparelhos ficam livres até alguém tocar em 🤖 AUTOMÁTICO.\n"
+                       "🌙 A varredura das 23:30 continua valendo (segurança).\n\n"
+                       f"Quem autoriza: <b>{B.esc(nome)}</b>. Confirma?")
+            else:
+                txt = (texto_livre() + "\n\n🤖 Voltar ao <b>automático</b>? As regras configuradas voltam a valer na "
+                       f"hora.\nQuem autoriza: <b>{B.esc(nome)}</b>.")
+            await tela(txt, Kb([[Bt("✅ Confirmar", callback_data=f"ac|lv|{partes[2]}|ok"),
+                                 Bt("Cancelar", callback_data="ac|menu")]]))
+            return
+        if quer == livre_ativo():
+            await q.answer("Já está assim.", show_alert=True)
+            return
+        await q.answer("Feito.")
+        txt = await mudar_livre(context.bot, quer, nome, q.from_user.id)
+        await tela(txt, kb_principal())
+        return
     if acao == "au":  # controle automático 23°
         op = partes[2]
         if op in ("p1", "p3", "ph", "r", "on", "off"):
@@ -345,6 +430,10 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if not pode_operar(q.from_user.id, q.message.chat.id):
         await q.answer("Ligar/desligar o ar só pelo grupo do robô (no privado, só o gestor).", show_alert=True)
+        return
+    if acao == "vz":  # confirmação de comando de voz
+        import voz
+        await voz.confirmar(q, context, partes[2])
         return
     if acao in ("tp", "tn"):  # pergunta "ajustar para 23°?"
         await botao_ajuste(q, context, acao, partes[2], ac)
@@ -793,16 +882,20 @@ async def vigiar(context: ContextTypes.DEFAULT_TYPE):
     est["erros"] = agora
 
     # 3) horários automáticos (desligar: aviso N min antes, com botão de adiar)
-    await horarios_tick(bot, ac, est)
-    await conferencias_tick(bot, ac, est)
-    await temperatura_tick(bot, ac, est)
+    solto = livre_ativo()  # modo LIVRE: nenhuma automação mexe nos aparelhos (menos a varredura das 23:30)
+    await horarios_tick(bot, ac, est, so_varredura=solto)
+    if not solto:
+        await conferencias_tick(bot, ac, est)
+        await temperatura_tick(bot, ac, est)
     await teste_tick(bot, ac, est)
     try:
-        await auto_tick(bot, ac, est)
+        if not solto:
+            await auto_tick(bot, ac, est)
     except Exception:
         B.log.exception("AC: controle automático falhou")
-    await bloqueio_tick(bot, ac, est)
-    await alertas_tick(bot, ac, est)
+    if not solto:
+        await bloqueio_tick(bot, ac, est)
+        await alertas_tick(bot, ac, est)
     await painel_tick(bot, ac, est)
     try:
         await rel_tick(bot, ac, est)
@@ -859,7 +952,12 @@ def _lst_item(ac, it):
     return [u for u in ac["unidades"] if _bate(u["nome"], it["filtro"]) and bool(u.get("ligado")) != it["ligar"]]
 
 
-async def horarios_tick(bot, ac, est):
+# 14/12: noites em que a loja funciona depois das 23:30 – a varredura não roda (24→25/12 e 31/12→01/01)
+VARREDURA_EXCECOES = ("12-24", "12-31")
+
+
+async def horarios_tick(bot, ac, est, so_varredura=False):
+    """so_varredura=True (modo LIVRE): só a varredura das 23:30, que é a segurança de que tudo desliga."""
     import hashlib
     hj = _agora()
     hoje = hj.date().isoformat()
@@ -867,6 +965,10 @@ async def horarios_tick(bot, ac, est):
     for h in horarios():
         if h.get("dias") and hj.weekday() not in h["dias"]:
             continue
+        if so_varredura and not h.get("silencioso"):
+            continue
+        if h.get("silencioso") and hj.strftime("%m-%d") in VARREDURA_EXCECOES:
+            continue  # Natal / Réveillon: a loja fica aberta depois das 23:30
         ligar = bool(h.get("ligar"))
         chave = f"{hoje}|{h['hora']}|{h.get('filtro', '')}|{int(ligar)}"
         k = hashlib.md5(chave.encode()).hexdigest()[:10]
@@ -2077,9 +2179,12 @@ def painel(ac, vista: int | None = None) -> tuple[str, Kb, str]:
     linhas.append([Bt("🌡️ Temperatura", callback_data="ac|tm"), Bt("🧪 Testar", callback_data="ac|tt"),
                    Bt("🔄", callback_data="ac|pnr")])
     c = auto_cfg()
-    livre = c.get("pausa_ate") and time.time() < c["pausa_ate"]
-    rot = ("🔓 Livre (auto 23° pausado)" if livre else "🤖 Auto 23° ligado") if c.get("ligado") else "🤖 Auto 23° desligado"
-    linhas.append([Bt(rot, callback_data="ac|au|v")])
+    pausa = c.get("pausa_ate") and time.time() < c["pausa_ate"]
+    rot = ("🔓 Livre (auto 23° pausado)" if pausa else "🤖 Auto 23° ligado") if c.get("ligado") else "🤖 Auto 23° desligado"
+    if livre_ativo():
+        L.insert(1, texto_livre())
+        rot = "🔓 MODO LIVRE"
+    linhas.append([Bt(rot, callback_data="ac|au|v"), _botao_livre()])
     linhas.append([Bt("🔓 Ligar fora do horário", callback_data="ac|lf"), Bt("☰ Menu", callback_data="ac|menu")])
     assin = "|".join(f"{x['id']}:{int(bool(x.get('ligado')))}:{x.get('erro', '0')}" for x in sorted(u, key=lambda x: x["id"]))
     return "\n".join(L), Kb(linhas), f"{vista}|{rot}|{assin}"

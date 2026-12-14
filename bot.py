@@ -6421,6 +6421,9 @@ def montar_app(token: str) -> Application:
     import ac_bot as ACB
     ACB.setup(_sys.modules[__name__])
     ACB.registrar_handlers(app)
+    import voz as VOZ  # comando de voz do ar (áudio → Whisper → confirmação)
+    VOZ.setup(_sys.modules[__name__], ACB)
+    VOZ.registrar_handlers(app)
     from telegram.ext import TypeHandler
     app.add_handler(TypeHandler(Update, guardar_pessoa), group=-1)  # guarda nome/@ de quem fala com o robô
     app.add_handler(CallbackQueryHandler(fech_botao, pattern=r"^fr\|"))
