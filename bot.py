@@ -4759,6 +4759,29 @@ def fila_destino():
     return tg_destino()
 
 
+def fila_destinos() -> list:
+    """Destino principal + extras (/configurar_fila tambem, mandado em outro tópico – ex.: Bot - Diretoria)."""
+    lst = [fila_destino()]
+    for c, t in CFG.get("fila_extras") or []:
+        if (c, t or None) not in [(x[0], x[1] or None) for x in lst]:
+            lst.append((c, t or None))
+    return lst
+
+
+async def fila_enviar_todos(bot, texto, png=None):
+    for dest in fila_destinos():
+        try:
+            if png is not None:
+                try:
+                    await tg_enviar_foto(bot, png, texto, destino=dest)
+                    continue
+                except Exception:
+                    log.exception("Imagem da fila falhou para %s; mandando só o texto", dest)
+            await tg_enviar(bot, texto, destino=dest)
+        except Exception:
+            log.exception("Alerta da fila não foi para %s", dest)
+
+
 async def tg_enviar_foto(bot, png: bytes, legenda: str, destino=None):
     gid, top = destino or tg_destino()
     destino = gid or CFG.get("gestor_chat_id")
@@ -4850,22 +4873,19 @@ async def vigiar_fila(context: ContextTypes.DEFAULT_TYPE):
         texto = texto_novos_grupos(entraram, grupos, pessoas, recorde, estado["grupos_dia"], estado["pessoas_dia"],
                                    anterior=_fila_anterior(estado))
         estado["grupos_alerta"] = grupos
-        enviado = False
+        png = None
         if tg_cfg().get("alerta_com_imagem", True):
             try:  # imagem no layout da Tagme, com o texto curto de legenda
                 import fila_imagem
                 png = await asyncio.to_thread(fila_imagem.desenhar, na_fila, _primeiro_nome,
                                               novos={_id(o) for o in novos})
-                await tg_enviar_foto(context.bot, png, texto, destino=fila_destino())
-                enviado = True
             except Exception:
                 log.exception("Imagem da fila falhou; mandando só o texto")
-        if not enviado:
-            await tg_enviar(context.bot, texto, destino=fila_destino())
+        await fila_enviar_todos(context.bot, texto, png)
     if grupos == 0 and estado.get("tinha_fila") and tg_cfg().get("avisar_fila_zerada", True):
-        await tg_enviar(context.bot, destino=fila_destino(), texto="<b>Fila de espera encerrada, vamos encantar nossos clientes!!!</b> ✨\n"
-                                     f"Hoje a fila teve <b>{plural(estado['grupos_dia'], 'grupo')}</b> · "
-                                     f"<b>{plural(estado['pessoas_dia'], 'pessoa')}</b>")
+        await fila_enviar_todos(context.bot, "<b>Fila de espera encerrada, vamos encantar nossos clientes!!!</b> ✨\n"
+                                f"Hoje a fila teve <b>{plural(estado['grupos_dia'], 'grupo')}</b> · "
+                                f"<b>{plural(estado['pessoas_dia'], 'pessoa')}</b>")
     estado["tinha_fila"] = grupos > 0
     estado["grupos_ult"] = grupos  # tamanho da fila nesta olhada (para dizer se cresceu na próxima)
     if grupos == 0:
@@ -5307,9 +5327,28 @@ async def cmd_configurar_fila(update: Update, context: ContextTypes.DEFAULT_TYPE
         await msg.reply_text("Só o gestor pode configurar.")
         return
     topico = msg.message_thread_id if msg.is_topic_message else 0
+    arg = normalizar(context.args[0]) if context.args else ""
+    extras = [list(x) for x in (CFG.get("fila_extras") or [])]
+    aqui = [update.effective_chat.id, topico]
+    if arg.startswith("TAMBEM") or arg.startswith("ADICION"):
+        if aqui not in extras:
+            extras.append(aqui)
+        salvar_ajuste(fila_extras=extras)
+        await msg.reply_text("✅ Pronto! Os alertas da fila de espera vão chegar TAMBÉM aqui "
+                             f"(agora em {len(fila_destinos())} lugares). Para parar aqui: /configurar_fila parar")
+        return
+    if arg.startswith("PARAR") or arg.startswith("REMOV"):
+        extras = [x for x in extras if x != aqui]
+        salvar_ajuste(fila_extras=extras)
+        await msg.reply_text("✅ Ok, os alertas da fila não vêm mais para cá"
+                             + (" (este é o destino principal: para trocar, mande /configurar_fila no tópico novo)."
+                                if [str(x) for x in aqui] == [str(CFG.get("fila_grupo_chat_id")), str(CFG.get("fila_topico_id") or 0)]
+                                else "."))
+        return
     salvar_ajuste(fila_grupo_chat_id=update.effective_chat.id, fila_topico_id=topico)
     await msg.reply_text("✅ Pronto! Os alertas da fila de espera (novo grupo na fila, imagem da fila e fila zerada) "
-                         "vão chegar aqui. As reservas continuam no tópico da Tagme.")
+                         "vão chegar aqui. As reservas continuam no tópico da Tagme.\n"
+                         "Para mandar também em outro tópico/grupo, mande lá: /configurar_fila tambem")
 
 
 async def cmd_configurar_tagme(update: Update, context: ContextTypes.DEFAULT_TYPE):
