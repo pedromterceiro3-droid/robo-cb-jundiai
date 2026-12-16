@@ -72,6 +72,7 @@ def pode_operar(uid, chat_id) -> bool:
         return False
     grupos = {str(B.CFG.get(k)) for k in ("ac_grupo_chat_id", "grupo_chat_id", "tagme_grupo_chat_id",
                                           "fila_grupo_chat_id", "ac_ger_chat_id") if B.CFG.get(k)}
+    grupos |= {str(c) for c, _ in (B.CFG.get("ac_extras") or [])}  # /configurar_ac tambem
     return str(chat_id) in grupos
 
 
@@ -491,8 +492,13 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         r = ativos[0]
         linhas = [[Bt("🔓 Liberar TODOS", callback_data="ac|lfg|all")]]
         for i, a in enumerate(AI.ORDEM):
-            if any(AI.area(x["nome"]) == a and _bate(x["nome"], r["filtro"]) for x in ac["unidades"]):
+            us = [x for x in ac["unidades"] if AI.area(x["nome"]) == a]
+            if not us:
+                continue
+            if any(_bate(x["nome"], r["filtro"]) for x in us):
                 linhas.append([Bt(f"🔓 {a}", callback_data=f"ac|lfg|a{i}")])
+            else:  # 15/12: área fora do período (ex.: Eventos) – não é desligada, mas o automático 23° mexe nela
+                linhas.append([Bt(f"🔓 {a} (tirar do automático 23°)", callback_data=f"ac|lfg|a{i}")])
         linhas.append([Bt("☰ Menu do ar", callback_data="ac|menu")])
         await mostrar(f"<b>Ligar fora do horário programado</b>\nAgora o ar fica desligado até as <b>{r['fim']}</b> "
                       "nesses setores. Liberando, o robô <b>não desliga</b> mais até o fim desse período e "
@@ -502,6 +508,17 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lst = _alvos_teste(ac, quem)
         liberar_no_bloqueio([x["id"] for x in lst])
         r = (bloqueios_ativos() or [{"fim": "o fim do período"}])[0]
+        # também fora do automático 23° até o fim do período (senão ele trava em 23° e faz rodízio)
+        try:
+            hj = _agora()
+            hh, mm = map(int, (r.get("fim") or "").split(":")) if ":" in str(r.get("fim")) else (hj.hour + 3, 0)
+            ate = hj.replace(hour=min(hh, 23), minute=mm, second=0).timestamp()
+            folga = B.ler(_arq("ac_folga.json"), {})  # arquivo próprio: o auto_tick junta com o "manual"
+            for x in lst:
+                folga[str(x["id"])] = max(folga.get(str(x["id"]), 0), ate)
+            B.gravar(_arq("ac_folga.json"), folga)
+        except Exception:
+            B.log.warning("AC: não tirei do automático os liberados", exc_info=True)
         nome = getattr(q.from_user, "first_name", None) or "alguém"
         await q.answer("Liberado!")
         desl = [x for x in lst if not x.get("ligado")]
@@ -1806,6 +1823,9 @@ async def auto_tick(bot, ac, est):
                 _auto_log(a, f"{u['nome']} religado na mão: folga de {c['folga_manual_min']} min")
             vis[k] = [lig, agora]
             a.get("ligando", {}).pop(k, None)
+    for k, t in (B.ler(_arq("ac_folga.json"), {}) or {}).items():  # liberados pelo "Ligar fora do horário"
+        if t > agora:
+            manual[k] = max(manual.get(k, 0), t)
     for k in [k for k, t in manual.items() if t < agora]:
         manual.pop(k)
     ativos = bloqueios_ativos()
@@ -2198,7 +2218,13 @@ def _vista_painel(pn) -> int | None:
 
 
 async def painel_tick(bot, ac, est, forcar=False):
-    pn = est.get("painel")
+    await _painel_um(bot, ac, est, est.get("painel"), "painel", forcar)
+    for pn in list(est.get("paineis_extra") or []):  # painéis adicionais (/ac_painel tambem)
+        if await _painel_um(bot, ac, est, pn, None, forcar) == "apagado":
+            est["paineis_extra"] = [p for p in est.get("paineis_extra") or [] if p is not pn]
+
+
+async def _painel_um(bot, ac, est, pn, chave, forcar):
     if not pn:
         return
     txt, kb, assin = painel(ac, _vista_painel(pn))
@@ -2211,8 +2237,9 @@ async def painel_tick(bot, ac, est, forcar=False):
     except Exception as e:
         if "not modified" not in str(e).lower():
             if "not found" in str(e).lower() or "can't be edited" in str(e).lower():
-                est["painel"] = None  # apagaram o painel
-                return
+                if chave:
+                    est[chave] = None  # apagaram o painel
+                return "apagado"
             B.log.warning("AC: não atualizei o painel: %s", e)
     pn.update(assin=assin, em=time.time())
 
@@ -2233,6 +2260,23 @@ async def cmd_ac_painel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # só mostra uma cópia aqui, sem trocar o painel fixado no grupo
         await msg.reply_text(B.limpar_texto(txt), parse_mode=ParseMode.HTML, reply_markup=kb)
         await msg.reply_text("☝️ Prévia do painel. O painel fixado do grupo não mudou (ele se atualiza sozinho).")
+        return
+    if context.args and context.args[0].lower() in ("tambem", "também", "extra", "mais"):
+        # painel ADICIONAL: o principal continua onde está e os dois se atualizam sozinhos
+        m = await context.bot.send_message(update.effective_chat.id, B.limpar_texto(txt), parse_mode=ParseMode.HTML,
+                                           reply_markup=kb, **({"message_thread_id": msg.message_thread_id}
+                                                               if msg.is_topic_message else {}))
+        est = B.ler(_arq("ac_estado.json"), {})
+        extras = [p for p in (est.get("paineis_extra") or []) if not (
+            p.get("chat") == m.chat.id and int(p.get("thread") or 0) == int(msg.message_thread_id or 0))]
+        extras.append({"chat": m.chat.id, "msg": m.message_id, "thread": msg.message_thread_id if msg.is_topic_message
+                       else 0, "assin": assin, "em": time.time()})
+        est["paineis_extra"] = extras
+        B.gravar(_arq("ac_estado.json"), est)
+        try:
+            await context.bot.pin_chat_message(m.chat.id, m.message_id, disable_notification=True)
+        except Exception:
+            await msg.reply_text("Painel extra criado. Para fixar: toque e segure → Fixar.")
         return
     m = await context.bot.send_message(update.effective_chat.id, B.limpar_texto(txt), parse_mode=ParseMode.HTML,
                                        reply_markup=kb,
@@ -2362,8 +2406,30 @@ async def cmd_configurar_ac(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("Só o gestor pode configurar.")
         return
     topico = msg.message_thread_id if msg.is_topic_message else 0
+    arg = (context.args[0].lower() if context.args else "")
+    extras = [list(x) for x in (B.CFG.get("ac_extras") or [])]
+    aqui = [update.effective_chat.id, topico]
+    if arg.startswith(("tambem", "também", "adicion")):
+        if aqui not in extras:
+            extras.append(aqui)
+        B.salvar_ajuste(ac_extras=extras)
+        await msg.reply_text("✅ Pronto! Neste tópico também dá para operar o ar: /ac (menu), comandos de voz e "
+                             "botões. Os avisos automáticos continuam no tópico principal.\n"
+                             "Quer o painel fixo aqui também? Mande: /ac_painel tambem\n"
+                             "Para tirar daqui: /configurar_ac parar")
+        return
+    if arg.startswith(("parar", "remov")):
+        B.salvar_ajuste(ac_extras=[x for x in extras if x != aqui])
+        est = B.ler(_arq("ac_estado.json"), {})
+        est["paineis_extra"] = [p for p in (est.get("paineis_extra") or []) if p.get("chat") != aqui[0]
+                                or int(p.get("thread") or 0) != int(topico or 0)]
+        B.gravar(_arq("ac_estado.json"), est)
+        await msg.reply_text("✅ Ok, este tópico não opera mais o ar (o painel extra daqui, se tinha, parou de "
+                             "atualizar – pode apagar).")
+        return
     B.salvar_ajuste(ac_grupo_chat_id=update.effective_chat.id, ac_topico_id=topico)
-    await msg.reply_text("✅ Pronto! Os avisos do ar-condicionado (erros e horários automáticos) vão chegar aqui.")
+    await msg.reply_text("✅ Pronto! Os avisos do ar-condicionado (erros e horários automáticos) vão chegar aqui.\n"
+                         "Para também operar o ar em OUTRO tópico, mande lá: /configurar_ac tambem")
 
 
 def registrar_handlers(app):

@@ -150,6 +150,9 @@ def _onde_vale(msg, uid) -> bool:
     for ck, tk in (("ac_grupo_chat_id", "ac_topico_id"), ("ac_ger_chat_id", "ac_ger_topico_id")):
         if str(B.CFG.get(ck)) == str(chat.id) and int(B.CFG.get(tk) or 0) in (0, int(top or 0)):
             return A.pode_operar(uid, chat.id)
+    for c, t in B.CFG.get("ac_extras") or []:  # /configurar_ac tambem
+        if str(c) == str(chat.id) and int(t or 0) in (0, int(top or 0)):
+            return A.pode_operar(uid, chat.id)
     return False
 
 
