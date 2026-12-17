@@ -137,8 +137,14 @@ def novo_pedido(ligar: bool, unidades: list[dict], origem: str, temp: float | No
          "origem": origem}
     if temp is not None:
         p["temp"] = float(temp)
-    for tentativa in range(3):
-        _garantir_ramo()
+    for tentativa in range(6):
+        if tentativa:
+            time.sleep(min(2 * tentativa, 8))
+        try:
+            _garantir_ramo()
+        except Exception as e:  # GitHub instável (500/502/503): tenta de novo
+            print(f"AC: GitHub instável ao preparar o pedido ({e}); tentando de novo")
+            continue
         try:
             lista, sha = baixar_pedidos()
         except Exception as e:
@@ -152,13 +158,19 @@ def novo_pedido(ligar: bool, unidades: list[dict], origem: str, temp: float | No
                  "content": base64.b64encode(cifrar_pedidos({"pedidos": lista})).decode()}
         if sha:
             corpo["sha"] = sha
-        r = _api("PUT", f"/contents/{ARQ_PED}", json=corpo)
+        try:
+            r = _api("PUT", f"/contents/{ARQ_PED}", json=corpo)
+        except Exception as e:
+            print(f"AC: falha de conexão com o GitHub ({e}); tentando de novo")
+            continue
         if r.status_code in (200, 201):
             return p
-        if r.status_code not in (409, 422):
-            r.raise_for_status()
-        time.sleep(1.5)  # outro pedido gravou ao mesmo tempo: tenta de novo
-    raise RuntimeError("não consegui gravar o pedido no GitHub")
+        if r.status_code in (409, 422) or r.status_code >= 500:
+            # 409/422: outro pedido gravou ao mesmo tempo · 5xx: instabilidade do GitHub → tenta de novo
+            print(f"AC: GitHub respondeu {r.status_code} ao gravar o pedido; tentativa {tentativa + 1}")
+            continue
+        r.raise_for_status()
+    raise RuntimeError("o GitHub está instável agora (não aceitou gravar o pedido depois de 6 tentativas)")
 
 
 # ------------------------------------------------------------------ notebook

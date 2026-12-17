@@ -1605,9 +1605,10 @@ async def lk_oferecer(bot, num, chat=None):
     await oc_enviar_com_foto(bot, int(g), None, o, texto, kb)
 
 
-def _kb_lk(linhas, num):
+def _kb_lk(linhas, num, voltar=None):
     linhas = [l for l in linhas if l]
-    linhas.append([InlineKeyboardButton("✖️ Cancelar", callback_data=f"lk|x|{num}")])
+    rod = [InlineKeyboardButton("⬅️ Voltar", callback_data=voltar)] if voltar else []
+    linhas.append(rod + [InlineKeyboardButton("✖️ Cancelar", callback_data=f"lk|x|{num}")])
     return InlineKeyboardMarkup(linhas)
 
 
@@ -1625,7 +1626,7 @@ async def lk_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
     titulo = f"📤 <b>Registrar a ocorrência #{num} no Leankeep</b>\n{esc((o.get('texto') or '(só foto)')[:200])}\n\n"
 
     async def mostrar(txt, kb):
-        if passo == "g":  # 1º passo: mensagem nova (o cartão com foto fica como está)
+        if passo == "g":  # 1º passo: mensagem nova (o cartão com foto fica como está); "G" = voltar ao 1º passo
             await enviar(context.bot, q.message.chat.id, titulo + txt, reply_markup=kb)
             try:
                 await q.edit_message_reply_markup(None)
@@ -1645,7 +1646,7 @@ async def lk_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
         await BATIDAO.depois_leankeep(context.bot, num)  # lote do batidão: segue para a próxima foto
         return
-    if o.get("leankeep") and not str(o["leankeep"].get("numero", "")).startswith("SALVA") and passo in ("g", "s"):
+    if o.get("leankeep") and not str(o["leankeep"].get("numero", "")).startswith("SALVA") and passo in ("g", "G", "s"):
         await q.answer(f"Já registrada no Leankeep: {o['leankeep'].get('numero')}", show_alert=True)
         return
     areas = lk_areas()
@@ -1653,7 +1654,7 @@ async def lk_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer("Primeiro rode /testar_leankeep (carrega os grupos e áreas).", show_alert=True)
         return
     await q.answer()
-    if passo == "g":
+    if passo in ("g", "G"):
         bts = [InlineKeyboardButton(nome.title(), callback_data=f"lk|a|{num}|{gid}") for gid, (nome, _) in areas.items()]
         await mostrar("<b>1/3 – Grupo de áreas?</b>", _kb_lk([bts[i:i + 2] for i in range(0, len(bts), 2)], num))
     elif passo == "a":
@@ -1661,7 +1662,7 @@ async def lk_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         nome_g, lst = areas.get(gid, ("?", []))
         bts = [InlineKeyboardButton(n.split("/")[0].title()[:30], callback_data=f"lk|p|{num}|{gid}|{aid}") for aid, n in lst]
         await mostrar(f"Grupo: <b>{esc(nome_g.title())}</b>\n\n<b>2/3 – Área?</b>",
-                      _kb_lk([bts[i:i + 2] for i in range(0, len(bts), 2)], num))
+                      _kb_lk([bts[i:i + 2] for i in range(0, len(bts), 2)], num, voltar=f"lk|G|{num}"))
     elif passo == "p":
         gid, aid = p[3], p[4]
         nome_g, lst = areas.get(gid, ("?", []))
@@ -1669,7 +1670,7 @@ async def lk_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         bts = [InlineKeyboardButton(f"{e} {PRIOR_COD[c]}", callback_data=f"lk|c|{num}|{gid}|{aid}|{c}")
                for c, e in (("A", "🔴"), ("M", "🟡"), ("B", "🟢"))]
         await mostrar(f"Grupo: <b>{esc(nome_g.title())}</b> · Área: <b>{esc(nome_a.split('/')[0].title())}</b>\n\n"
-                      f"<b>3/3 – Prioridade?</b>", _kb_lk([bts], num))
+                      f"<b>3/3 – Prioridade?</b>", _kb_lk([bts], num, voltar=f"lk|a|{num}|{gid}"))
     elif passo == "c":
         gid, aid, pr = p[3], p[4], p[5]
         nome_g, lst = areas.get(gid, ("?", []))
@@ -1682,7 +1683,8 @@ async def lk_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
                   f"• Descrição: {esc((o.get('texto') or '(só foto)')[:300])}")
         if not aud_cfg().get("ativo", True):
             await mostrar(resumo, _kb_lk([[InlineKeyboardButton("✅ Registrar no Leankeep",
-                                                                callback_data=f"lk|s|{num}|{gid}|{aid}|{pr}|0")]], num))
+                                                                callback_data=f"lk|s|{num}|{gid}|{aid}|{pr}|0")]], num,
+                                         voltar=f"lk|p|{num}|{gid}|{aid}"))
             return
         await mostrar(resumo + "\n\n⏳ <i>Conferindo a auditoria (batidão) da semana…</i>", None)
         try:
@@ -1703,7 +1705,7 @@ async def lk_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             bts = [[InlineKeyboardButton(f"🔎 Batidão: abrir a {sit['proximo']} e registrar nela",
                                          callback_data=f"lk|s|{num}|{gid}|{aid}|{pr}|N")],
                    [InlineKeyboardButton("📌 Ocorrência avulsa (fora do batidão)", callback_data=f"lk|s|{num}|{gid}|{aid}|{pr}|0")]]
-        await mostrar(resumo + "\n" + linha, _kb_lk(bts, num))
+        await mostrar(resumo + "\n" + linha, _kb_lk(bts, num, voltar=f"lk|p|{num}|{gid}|{aid}"))
     elif passo == "s":
         gid, aid, pr = p[3], p[4], p[5]
         nome_g, lst = areas.get(gid, ("?", []))

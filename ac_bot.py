@@ -634,6 +634,9 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     q.message.message_id, txt, editar=True)
 
 
+_ULT_ERRO_PEDIDO = 0.0
+
+
 async def pedir(bot, ligar, lst, origem, chat, msg_id, texto, editar, temp=None, acompanhar=True):
     import ac_local
     if temp is None:
@@ -644,11 +647,25 @@ async def pedir(bot, ligar, lst, origem, chat, msg_id, texto, editar, temp=None,
     try:
         p = await asyncio.to_thread(ac_local.novo_pedido, ligar, lst, origem, temp)
     except Exception as e:
-        t = f"Não consegui mandar o pedido: {e}"
+        import re as _re
+        curto = _re.sub(r"https?://\S+", "", str(e)).replace("For more information check:", "").strip()[:160]
+        B.log.warning("AC: pedido %s não foi gravado: %s", origem, e)
+        t = (f"⚠️ Não consegui mandar o pedido agora ({curto}).\n"
+             "Costuma ser instabilidade passageira do GitHub: tente de novo em 1–2 minutos.")
         if editar:
-            await bot.edit_message_text(t, chat, msg_id)
-        else:
-            await bot.send_message(chat, t)
+            try:
+                await bot.edit_message_text(t, chat, msg_id)
+            except Exception:
+                pass
+            return
+        # pedido automático (horário, rodízio, varredura…): avisa no máximo 1 vez a cada 30 min, no tópico certo
+        global _ULT_ERRO_PEDIDO
+        if time.time() - _ULT_ERRO_PEDIDO > 1800:
+            _ULT_ERRO_PEDIDO = time.time()
+            try:
+                await avisar(bot, t + "\n(Era uma ação automática do robô: confira no painel se o aparelho ficou como devia.)")
+            except Exception:
+                pass
         return
     if editar:
         await bot.edit_message_text(B.limpar_texto(texto), chat, msg_id, parse_mode=ParseMode.HTML)
