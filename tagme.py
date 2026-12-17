@@ -85,6 +85,10 @@ class TagmePausa(RuntimeError):
     """Login da Tagme em pausa depois de uma recusa (não insistir a cada 5 minutos)."""
 
 
+class TagmeCodigoEmail(RuntimeError):
+    """O Portal de acesso pediu o código de uso único enviado por e-mail (17/12)."""
+
+
 class Tagme:
     def __init__(self, email: str, senha: str, venue_id: str, arquivo_sessao=None,
                  venue_slug: str = "coco-bambu-jundiai", pedir_codigo=None):
@@ -100,6 +104,7 @@ class Tagme:
                               "X-Venue-Id": venue_id, "X-Venue-Slug": venue_slug})
         self._campos_logados = set()
         self.falhas, self.pausa_ate, self.ultimo_erro = 0, 0.0, ""
+        self.sso_cookies: dict = {}
         try:
             d = json.loads(open(arquivo_sessao, encoding="utf-8").read())
             if (d.get("email") or "").strip().lower() == email.strip().lower():
@@ -109,6 +114,7 @@ class Tagme:
                 self.ultimo_erro = d.get("ultimo_erro", "")
                 for k, v in (d.get("cookies") or {}).items():  # "lembrar este dispositivo" da Tagme
                     self.http.cookies.set(k, v, domain="api.apps.tagme.com.br")
+                self.sso_cookies = dict(d.get("sso_cookies") or {})  # 17/12: sessão do Portal de acesso
         except Exception:
             pass
 
@@ -120,7 +126,8 @@ class Tagme:
                     json.dump({"email": self.email, "token": self.token, "refresh": self.refresh,
                                "falhas": self.falhas, "pausa_ate": self.pausa_ate,
                                "ultimo_erro": self.ultimo_erro,
-                               "cookies": {c.name: c.value for c in self.http.cookies.jar}}, f)
+                               "cookies": {c.name: c.value for c in self.http.cookies.jar},
+                               "sso_cookies": self.sso_cookies}, f)
             except Exception:
                 pass
 
@@ -148,6 +155,8 @@ class Tagme:
             # Insistir a cada rodada (5 em 5 min) faz o firewall da Tagme bloquear o robô ainda mais.
             self.falhas += 1
             self.pausa_ate = agora + 60 * min(30 * 2 ** (self.falhas - 1), 240)
+            if isinstance(e, TagmeCodigoEmail):  # cada tentativa manda um e-mail novo: espera alguém rodar o LOGIN_TAGME
+                self.pausa_ate = agora + 12 * 3600
             self.ultimo_erro = str(e)[:200]
             self.token = None
             self._salvar()
@@ -200,11 +209,28 @@ class Tagme:
     def _login_sso(self):
         """Mesmo caminho do navegador: tela do Portal de acesso -> código -> troca pelo acesso."""
         sso = _cliente(NAVEGADOR, seguir=False)
+        for k, v in (self.sso_cookies or {}).items():  # sessão já aberta no Portal: entra sem senha/código
+            try:
+                sso.cookies.set(k, v, domain="sso.tagme.com.br")
+            except Exception:
+                pass
+
+        def guardar_sso():
+            try:
+                self.sso_cookies = {c.name: c.value for c in sso.cookies.jar}
+                self._salvar()
+            except Exception:
+                pass
+
         state = secrets.token_hex(16)
         r = sso.get(SSO_AUTH, params={"client_id": "tagme-reservation", "redirect_uri": REDIRECT,
                                       "response_type": "code", "scope": "openid profile email",
                                       "state": state})
         log.info("Tagme: portal de acesso -> %s", r.status_code)
+        if r.status_code in (301, 302, 303) and "code=" in r.headers.get("location", ""):
+            log.info("Tagme: Portal de acesso ainda lembrava a sessão (sem senha nem código)")
+            guardar_sso()
+            return self._trocar_codigo(r.headers["location"])
         m = re.search(r'<form[^>]*action="([^"]+)"', r.text)
         if not m:
             raise RuntimeError(f"não achei o formulário do Portal de acesso (HTTP {r.status_code}).")
@@ -227,6 +253,27 @@ class Tagme:
             ocultos[campo] = self.pedir_codigo("Digite o código de 6 dígitos do autenticador: ").strip()
             r = sso.post(urljoin(str(r.url), _html.unescape(m2.group(1))), data=ocultos)
             log.info("Tagme: código do autenticador -> %s", r.status_code)
+        if r.status_code == 200 and 'name="emailCode"' in r.text:  # 17/12: código de uso único por e-mail
+            if not self.pedir_codigo:
+                raise TagmeCodigoEmail(
+                    "a Tagme passou a pedir um código enviado por e-mail para entrar. Rode o LOGIN_TAGME no "
+                    "notebook da loja e digite o código que chegar no e-mail (o robô para de tentar até lá, "
+                    "para não encher o e-mail de códigos)")
+            m2 = re.search(r'<form[^>]*id="kc-email-code-form"[^>]*action="([^"]+)"', r.text, re.S) or \
+                re.search(r'<form[^>]*action="([^"]+)"', r.text)
+            for tent in range(3):
+                cod = self.pedir_codigo("Digite o código de 6 dígitos que chegou no E-MAIL da Tagme: ").strip()
+                r2 = sso.post(urljoin(str(r.url), _html.unescape(m2.group(1))), data={"emailCode": cod, "login": ""})
+                log.info("Tagme: código do e-mail -> %s", r2.status_code)
+                if r2.status_code == 200 and 'name="emailCode"' in r2.text and tent < 2:
+                    print("A Tagme não aceitou esse código. Confira o último e-mail e tente de novo.")
+                    m3 = re.search(r'<form[^>]*id="kc-email-code-form"[^>]*action="([^"]+)"', r2.text, re.S)
+                    if m3:
+                        m2, r = m3, r2
+                    continue
+                r = r2
+                break
+        guardar_sso()
         destino = r.headers.get("location", "")
         if r.status_code not in (301, 302, 303) or "code=" not in destino:
             try:  # guarda a tela que voltou (sem senha) para diagnóstico, só no computador onde rodou
@@ -246,6 +293,9 @@ class Tagme:
                                + (f": {erro.group(1).strip()}" if erro else
                                   " (confira e-mail e senha no .env; se a conta usa código no celular, "
                                   "o robô não consegue entrar)."))
+        return self._trocar_codigo(destino)
+
+    def _trocar_codigo(self, destino):
         code = parse_qs(urlparse(destino).query).get("code", [""])[0]
         ultimo = None
         for corpo in ({"authorizationCode": code, "redirectUri": REDIRECT},):
