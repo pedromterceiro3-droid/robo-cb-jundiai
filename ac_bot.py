@@ -2280,7 +2280,8 @@ def painel(ac, vista: int | None = None) -> tuple[str, Kb, str]:
         L.insert(1, texto_livre())
         rot = "🔓 MODO LIVRE"
     linhas.append([Bt(rot, callback_data="ac|au|v"), _botao_livre()])
-    linhas.append([Bt("🔓 Ligar fora do horário", callback_data="ac|lf"), Bt("☰ Menu", callback_data="ac|menu")])
+    linhas.append([Bt("🔓 Ligar fora do horário", callback_data="ac|lf"), Bt("🚀 Turbo", callback_data="ac|tb")])
+    linhas.append([Bt("☰ Menu completo do ar", callback_data="ac|menu")])
     assin = "|".join(f"{x['id']}:{int(bool(x.get('ligado')))}:{x.get('erro', '0')}" for x in sorted(u, key=lambda x: x["id"]))
     return "\n".join(L), Kb(linhas), f"{vista}|{rot}|{assin}"
 
