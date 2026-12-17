@@ -267,7 +267,7 @@ def rodada_notebook(guarda: Path) -> dict:
                 if f and f.get("ok") and f.get("msg") == "enviado à central":
                     if p.get("temp") is not None:
                         errados = [a["nome"] for a in p["alvos"]
-                                   if abs(((por_id.get(a["id"]) or {}).get("alvo") or -99) - p["temp"]) > 0.6]
+                                   if abs(((por_id.get(a["id"]) or {}).get("alvo") or -99) - p["temp"]) > 0.3]
                     else:
                         errados = [a["nome"] for a in p["alvos"]
                                    if (por_id.get(a["id"]) or {}).get("ligado") != p["ligar"]]

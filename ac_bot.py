@@ -168,7 +168,7 @@ def kb_menu():
                [Bt("⏰ Horários", callback_data="ac|h"), Bt("📷 Ver imagem", callback_data="ac|img")],
                [Bt("🔓 Ligar fora do horário programado", callback_data="ac|lf")],
                [Bt("🧪 Testar equipamentos", callback_data="ac|tt"), Bt("🤖 Automático 23°", callback_data="ac|au|v")],
-               [Bt("🚀 TURBO (ligar todo o salão)", callback_data="ac|tb")],
+               [Bt("🚀 Turbo 19°", callback_data="ac|tb"), Bt("🌿 Econômico 23,5°", callback_data="ac|ec")],
                [_botao_livre()],
                [Bt("🔄 Atualizar", callback_data="ac|mr"), Bt("Fechar", callback_data="ac|x")]])
 
@@ -180,7 +180,7 @@ def kb_principal():
                [Bt("🔎 Quem está ligado", callback_data="ac|cfn"), Bt("🔄 Atualizar", callback_data="ac|r")],
                [Bt("🔓 Ligar fora do horário programado", callback_data="ac|lf")],
                [Bt("🧪 Testar equipamentos", callback_data="ac|tt"), Bt("🤖 Automático 23°", callback_data="ac|au|v")],
-               [Bt("🚀 TURBO (ligar todo o salão)", callback_data="ac|tb")],
+               [Bt("🚀 Turbo 19°", callback_data="ac|tb"), Bt("🌿 Econômico 23,5°", callback_data="ac|ec")],
                [_botao_livre()]])
 
 
@@ -541,20 +541,30 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.message.reply_text(B.limpar_texto(txt), parse_mode=ParseMode.HTML, reply_markup=kb)
         except Exception:
             pass
-    elif acao == "tb":  # 17/12 TURBO: liga todos os aparelhos do salão (áreas do automático 23°)
+    elif acao in ("tb", "ec"):  # 17/12 TURBO / ECONÔMICO: todos os aparelhos do salão ligados (áreas do automático)
         await q.answer()
         us = [x for x in ac["unidades"] if AI.area(x["nome"]) in AUTO_AREAS]
         desl = [x for x in us if not x.get("ligado")]
-        txt = (f"🚀 <b>TURBO</b>: ligar <b>todos</b> os aparelhos de {', '.join(AUTO_AREAS)}.\n"
+        if acao == "tb":
+            tt, cab = TURBO_TEMP, "🚀 <b>TURBO</b>"
+        else:
+            tt, cab = ECO_TEMP, "🌿 <b>MODO ECONÔMICO</b>"
+        cab += f": <b>todos</b> os aparelhos ligados e ajustados em <b>{AI._num(tt)}</b>"
+        extra = f" Os {len(us)} ficam em {AI._num(tt)}."
+        txt = (f"{cab} de {', '.join(AUTO_AREAS)}.\n"
                f"Agora: {len(us) - len(desl)} de {len(us)} ligados"
-               + (f" (vão ligar <b>{len(desl)}</b>)." if desl else " (já estão todos ligados).")
-               + "\nEnquanto o turbo valer, o robô <b>não desliga</b> esses aparelhos (sem rodízio do automático 23° "
+               + (f" (vão ligar <b>{len(desl)}</b>)." if desl else " (já estão todos ligados).") + extra
+               + "\nEnquanto valer, o robô <b>não desliga</b> nem muda esses aparelhos (sem rodízio do automático 23° "
                "e sem período desligado). O desligamento da noite e a varredura das 23:30 continuam valendo.\n\n"
                "Por quanto tempo?")
-        await mostrar(txt, Kb([[Bt("🚀 1 hora", callback_data="ac|tbg|1"), Bt("🚀 2 horas", callback_data="ac|tbg|2")],
-                               [Bt("🚀 Até fechar hoje", callback_data="ac|tbg|h")],
+        g, ic = ("tbg", "🚀") if acao == "tb" else ("ecg", "🌿")
+        await mostrar(txt, Kb([[Bt(f"{ic} 1 hora", callback_data=f"ac|{g}|1"), Bt(f"{ic} 2 horas", callback_data=f"ac|{g}|2")],
+                               [Bt(f"{ic} Até fechar hoje", callback_data=f"ac|{g}|h")],
                                [Bt("⬅️ Voltar", callback_data="ac|menu")]]))
-    elif acao == "tbg":
+    elif acao in ("tbg", "ecg"):
+        eco = acao == "ecg"
+        modo, ic = ("MODO ECONÔMICO", "🌿") if eco else ("TURBO", "🚀")
+        tt = ECO_TEMP if eco else TURBO_TEMP
         us = [x for x in ac["unidades"] if AI.area(x["nome"]) in AUTO_AREAS]
         desl = [x for x in us if not x.get("ligado")]
         hj = _agora()
@@ -563,8 +573,7 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ate = max(hj.replace(hour=h, minute=m, second=0).timestamp(), time.time() + 3600)
         else:
             ate = time.time() + 3600 * int(partes[2])
-        ate_txt = datetime.fromtimestamp(ate, hj.tzinfo).strftime("%H:%M") if hj.tzinfo else \
-            datetime.fromtimestamp(ate).strftime("%H:%M")
+        ate_txt = datetime.fromtimestamp(ate, hj.tzinfo).strftime("%H:%M")
         nome = getattr(q.from_user, "first_name", None) or "alguém"
         try:
             folga = B.ler(_arq("ac_folga.json"), {})
@@ -573,22 +582,27 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             B.gravar(_arq("ac_folga.json"), folga)
             liberar_no_bloqueio([x["id"] for x in us])
             est = B.ler(_arq("ac_estado.json"), {})
-            _auto_log(est.setdefault("auto", {}), f"TURBO até {ate_txt} por {nome}")
+            _auto_log(est.setdefault("auto", {}), f"{modo} até {ate_txt} por {nome}")
             B.gravar(_arq("ac_estado.json"), est)
         except Exception:
-            B.log.warning("AC: turbo não gravou a folga", exc_info=True)
-        if not desl:
-            await q.answer("Turbo valendo!")
-            await mostrar(f"🚀 <b>TURBO até {ate_txt}</b> (por {B.esc(nome)}): todos os {len(us)} aparelhos do salão "
-                          "já estavam ligados e o robô não vai desligar nenhum até lá.",
-                          Kb([[Bt("☰ Menu do ar", callback_data="ac|menu")]]))
-            return
+            B.log.warning("AC: %s não gravou a folga", modo, exc_info=True)
         await q.answer("Enviando…")
-        txt = (f"⏳ 🚀 <b>TURBO até {ate_txt}</b>: pedido para ligar {len(desl)} aparelho(s) do salão "
-               f"({B.esc(', '.join(x['nome'] for x in desl[:12]))}{' …' if len(desl) > 12 else ''}), "
-               f"por {B.esc(nome)}, enviado ao notebook da loja. O resultado aparece aqui em alguns minutos.")
-        await pedir(context.bot, True, desl, f"turbo:{q.from_user.id}", q.message.chat.id,
-                    q.message.message_id, txt, editar=True)
+        orig = f"{'eco' if eco else 'turbo'}:{q.from_user.id}"
+        lig_txt = (f"ligar {len(desl)} aparelho(s) ({B.esc(', '.join(x['nome'] for x in desl[:12]))}"
+                   f"{' …' if len(desl) > 12 else ''})") if desl else ""
+        if desl:
+            txt = (f"⏳ {ic} <b>{modo} até {ate_txt}</b>: pedido para {lig_txt}, por {B.esc(nome)}, enviado ao "
+                   "notebook da loja. O resultado aparece aqui em alguns minutos.")
+            await pedir(context.bot, True, desl, orig, q.message.chat.id, q.message.message_id, txt, editar=True)
+        if True:  # depois de ligar (o notebook faz os pedidos na ordem), ajusta a temperatura de todos
+            t2 = (f"⏳ {ic} <b>{modo} até {ate_txt}</b>: ajuste de <b>{AI._num(tt)}</b> nos {len(us)} aparelhos "
+                  f"do salão, por {B.esc(nome)}, enviado ao notebook da loja. O resultado aparece aqui em alguns minutos.")
+            if desl:
+                m2 = await q.message.reply_text(B.limpar_texto(t2), parse_mode=ParseMode.HTML)
+                await pedir(context.bot, True, us, orig, m2.chat.id, m2.message_id, t2, editar=False, temp=tt)
+            else:
+                await pedir(context.bot, True, us, orig, q.message.chat.id, q.message.message_id, t2, editar=True,
+                            temp=tt)
     elif acao == "tt":  # testar equipamentos: escolher todos ou uma área
         await q.answer()
         est = B.ler(_arq("ac_estado.json"), {})
@@ -1835,6 +1849,8 @@ async def cmd_configurar_gerencia(update: Update, context: ContextTypes.DEFAULT_
 #  Proteções: cada aparelho fica no mínimo 15 min ligado/desligado; 1 ação por área a cada 10 min;
 #  sempre fica pelo menos 1 ligado na área; quem religar na mão um aparelho que o robô desligou
 #  tem 1 h de folga (o robô não mexe nele); teste de equipamentos e períodos desligados têm prioridade.
+ECO_TEMP = 23.5  # 17/12: modo econômico (todos ligados, ajuste 23,5°)
+TURBO_TEMP = 19.0  # 17/12: turbo (todos ligados, ajuste 19°)
 AUTO_AREAS = ["Salão Jeri", "Salão Canoa", "Eventos", "Recepção", "Bar"]
 AUTO_PADRAO = {"ligado": True, "alvo": 23.0, "banda": 0.5, "min_ciclo": 15, "passo_min": 10,
                "abre": "11:00", "folga_manual_min": 60}
@@ -2013,7 +2029,7 @@ async def cmd_ac_auto(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # e um resumo no fim do dia (23:50), com a planilha detalhada.
 REL_HORA = "23:50"
 ORIGEM_NOME = {"auto": "Automático 23°", "horario": "Horários", "bloqueio": "Períodos desligados",
-               "teste": "Teste de equipamentos", "turbo": "Turbo (salão todo)", "telegram": "Pessoas pelo Telegram",
+               "teste": "Teste de equipamentos", "turbo": "Turbo (salão todo)", "eco": "Modo econômico", "telegram": "Pessoas pelo Telegram",
                "manual": "Na central / controle remoto"}
 
 
@@ -2280,7 +2296,8 @@ def painel(ac, vista: int | None = None) -> tuple[str, Kb, str]:
         L.insert(1, texto_livre())
         rot = "🔓 MODO LIVRE"
     linhas.append([Bt(rot, callback_data="ac|au|v"), _botao_livre()])
-    linhas.append([Bt("🔓 Ligar fora do horário", callback_data="ac|lf"), Bt("🚀 Turbo", callback_data="ac|tb")])
+    linhas.append([Bt("🔓 Ligar fora do horário", callback_data="ac|lf"), Bt("🚀 Turbo 19°", callback_data="ac|tb")])
+    linhas.append([Bt("🌿 Econômico 23,5°", callback_data="ac|ec")])
     linhas.append([Bt("☰ Menu completo do ar", callback_data="ac|menu")])
     assin = "|".join(f"{x['id']}:{int(bool(x.get('ligado')))}:{x.get('erro', '0')}" for x in sorted(u, key=lambda x: x["id"]))
     return "\n".join(L), Kb(linhas), f"{vista}|{rot}|{assin}"
