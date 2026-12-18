@@ -89,6 +89,75 @@ class TagmeCodigoEmail(RuntimeError):
     """O Portal de acesso pediu o código de uso único enviado por e-mail (17/12)."""
 
 
+def codigo_do_gmail(desde: float, espera: int = 180, remetente: str = "usetagme.com") -> str:
+    """17/12: lê o código de 6 dígitos que a Tagme mandou por e-mail, na caixa do Gmail do robô
+    (o Gmail do Pedro encaminha só os e-mails de noreply@usetagme.com para lá). Usa a senha de app
+    dos segredos ROBO_GMAIL / ROBO_GMAIL_SENHA_APP. Só lê e-mails da Tagme chegados depois de `desde`."""
+    import email as _email
+    import imaplib
+    import os
+    from email.utils import parsedate_to_datetime
+    conta = (os.getenv("ROBO_GMAIL") or "").strip()
+    senha = (os.getenv("ROBO_GMAIL_SENHA_APP") or "").replace(" ", "").strip()
+    if not (conta and senha):
+        return ""
+    fim = time.time() + espera
+    while time.time() < fim:
+        time.sleep(10)
+        try:
+            M = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=30)
+            try:
+                M.login(conta, senha)
+                M.select("INBOX", readonly=True)
+                dia = time.strftime("%d-%b-%Y", time.gmtime(desde - 86400))
+                _, ids = M.search(None, f'(FROM "{remetente}" SINCE {dia})')
+                melhor = None
+                for i in reversed((ids[0] or b"").split()[-10:]):
+                    _, dados = M.fetch(i, "(INTERNALDATE RFC822)")
+                    bruto = next((d for d in dados if isinstance(d, tuple)), None)
+                    if not bruto:
+                        continue
+                    quando = imaplib.Internaldate2tuple(bruto[0])
+                    ts = time.mktime(quando) if quando else 0
+                    msg = _email.message_from_bytes(bruto[1])
+                    try:
+                        ts = max(ts, parsedate_to_datetime(msg.get("Date")).timestamp())
+                    except Exception:
+                        pass
+                    if ts < desde - 30:
+                        continue
+                    partes = []
+                    for parte in msg.walk():
+                        if parte.get_content_type() in ("text/plain", "text/html"):
+                            try:
+                                partes.append(parte.get_payload(decode=True).decode(
+                                    parte.get_content_charset() or "utf-8", "replace"))
+                            except Exception:
+                                pass
+                    txt = " ".join(partes)
+                    txt = re.sub(r"(?is)<(style|script|head)[^>]*>.*?</\1>", " ", txt)
+                    txt = _html.unescape(re.sub(r"<[^>]+>", " ", txt))
+                    txt = re.sub(r"\s+", " ", txt)
+                    m = re.search(r"c[óo]digo[^0-9]{0,80}?\b(\d{6})\b", txt, re.I) or \
+                        re.search(r"(?<![#\d])\b(\d{6})\b(?!\d)", txt)
+                    if m and (melhor is None or ts > melhor[0]):
+                        melhor = (ts, m.group(1))
+                if melhor:
+                    log.info("Tagme: código do e-mail encontrado no Gmail do robô")
+                    return melhor[1]
+            finally:
+                try:
+                    M.logout()
+                except Exception:
+                    pass
+        except imaplib.IMAP4.error as e:
+            raise TagmeCodigoEmail(f"o Gmail do robô recusou a senha de app ({str(e)[:80]}): confira os segredos "
+                                   "ROBO_GMAIL e ROBO_GMAIL_SENHA_APP") from None
+        except Exception as e:
+            log.info("Tagme: Gmail do robô indisponível agora (%s)", str(e)[:100])
+    return ""
+
+
 class Tagme:
     def __init__(self, email: str, senha: str, venue_id: str, arquivo_sessao=None,
                  venue_slug: str = "coco-bambu-jundiai", pedir_codigo=None):
@@ -237,6 +306,7 @@ class Tagme:
         acao = urljoin(str(r.url), _html.unescape(m.group(1)))
         campos = dict(re.findall(r'<input[^>]*type="hidden"[^>]*name="([^"]+)"[^>]*value="([^"]*)"', r.text))
         campos.update({"username": self.email, "password": self.senha, "credentialId": ""})
+        inicio_login = time.time()
         r = sso.post(acao, data=campos)
         log.info("Tagme: envio do login -> %s", r.status_code)
         if r.status_code == 200 and re.search(r'name="(otp|totp)"', r.text):
@@ -254,7 +324,12 @@ class Tagme:
             r = sso.post(urljoin(str(r.url), _html.unescape(m2.group(1))), data=ocultos)
             log.info("Tagme: código do autenticador -> %s", r.status_code)
         if r.status_code == 200 and 'name="emailCode"' in r.text:  # 17/12: código de uso único por e-mail
-            if not self.pedir_codigo:
+            pedir = self.pedir_codigo
+            if not pedir:  # robô sozinho: pega o código no Gmail do robô (se configurado)
+                cod_auto = codigo_do_gmail(inicio_login)
+                if cod_auto:
+                    pedir = lambda _t, _c=[cod_auto]: (_c.pop() if _c else "")
+            if not pedir:
                 raise TagmeCodigoEmail(
                     "a Tagme passou a pedir um código enviado por e-mail para entrar. Rode o LOGIN_TAGME no "
                     "notebook da loja e digite o código que chegar no e-mail (o robô para de tentar até lá, "
@@ -262,7 +337,9 @@ class Tagme:
             m2 = re.search(r'<form[^>]*id="kc-email-code-form"[^>]*action="([^"]+)"', r.text, re.S) or \
                 re.search(r'<form[^>]*action="([^"]+)"', r.text)
             for tent in range(3):
-                cod = self.pedir_codigo("Digite o código de 6 dígitos que chegou no E-MAIL da Tagme: ").strip()
+                cod = pedir("Digite o código de 6 dígitos que chegou no E-MAIL da Tagme: ").strip()
+                if not cod:
+                    raise TagmeCodigoEmail("a Tagme não aceitou o código lido do e-mail; rode o LOGIN_TAGME no notebook")
                 r2 = sso.post(urljoin(str(r.url), _html.unescape(m2.group(1))), data={"emailCode": cod, "login": ""})
                 log.info("Tagme: código do e-mail -> %s", r2.status_code)
                 if r2.status_code == 200 and 'name="emailCode"' in r2.text and tent < 2:
