@@ -38,6 +38,8 @@ jobs:
           ROBO_ENV: ${{ secrets.ROBO_ENV }}
           TAGME_EMAIL: ${{ secrets.TAGME_EMAIL }}   # opcional: se existir, vale mais que o do ROBO_ENV
           TAGME_SENHA: ${{ secrets.TAGME_SENHA }}
+          ROBO_GMAIL: ${{ secrets.ROBO_GMAIL }}                     # Gmail do robô: lê o código que a Tagme manda por e-mail
+          ROBO_GMAIL_SENHA_APP: ${{ secrets.ROBO_GMAIL_SENHA_APP }}
           ACSMART_USUARIO: ${{ secrets.ACSMART_USUARIO }}   # login da central do ar
           ACSMART_SENHA: ${{ secrets.ACSMART_SENHA }}
           GITHUB_TOKEN: ${{ github.token }}                 # lê os pedidos de ligar/desligar
