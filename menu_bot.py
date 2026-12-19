@@ -69,6 +69,7 @@ SECOES = {
         ("nfstock", "🧾 Análise NF stock", None, False),
         ("todo", "✅ TO DO", None, False),
         ("todo_link", "🔗 Link do TO DO", None, False),
+        ("gemini_uso", "🤖 Uso do Gemini (fotos)", None, False),
     ]),
 }
 

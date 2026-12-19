@@ -6948,6 +6948,55 @@ def main():
     app.run_polling()
 
 
+GEMINI_NOMES = {"relogio": "🔒 Relógio do fechamento", "medidor": "💧 Medidores", "bar": "🍹 Bar (o que foi postado)",
+                "bar_itens": "🍹 Bar (desperdício/contagens/produção)", "batidao": "📸 Batidão (descrição)",
+                "conclusao": "✅ Conclusões / correções", "print_leankeep": "🧰 Print do Leankeep", "outros": "Outros"}
+
+
+async def cmd_gemini_uso(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/gemini_uso – quantas leituras de foto o robô fez no Gemini (hoje, ontem, 7 dias, mês)."""
+    if not _eh_gestor(update):
+        await update.effective_message.reply_text("Só o gestor pode ver o uso do Gemini.")
+        return
+    d = ler(DADOS / "gemini_uso.json", {})
+    dias = d.get("dias") or {}
+    hj = datetime.now(FUSO).date()
+    soma = lambda chaves, campo="ok": sum(v.get(campo, 0) for k in chaves for v in (dias.get(k) or {}).values())
+    k_hoje, k_ontem = hj.isoformat(), (hj - timedelta(days=1)).isoformat()
+    k7 = [(hj - timedelta(days=i)).isoformat() for i in range(7)]
+    kmes = [k for k in dias if k.startswith(hj.strftime("%Y-%m"))]
+    L = ["🤖 <b>Uso do Gemini (leitura de fotos)</b>", "",
+         f"• Hoje: <b>{soma([k_hoje])}</b> leitura(s)" + (f" · ⛔ {soma([k_hoje], 'limite')} barrada(s) pelo limite"
+                                                      if soma([k_hoje], 'limite') else ""),
+         f"• Ontem: <b>{soma([k_ontem])}</b>",
+         f"• Últimos 7 dias: <b>{soma(k7)}</b> (média {soma(k7) / 7:.0f}/dia)",
+         f"• Este mês: <b>{soma(kmes)}</b>", ""]
+    por = {}
+    for k in k7:
+        for tag, v in (dias.get(k) or {}).items():
+            por[tag] = por.get(tag, 0) + v.get("ok", 0)
+    if por:
+        L.append("<b>Por função (7 dias):</b>")
+        for tag, n in sorted(por.items(), key=lambda x: -x[1]):
+            L.append(f"• {GEMINI_NOMES.get(tag, tag)}: {n}")
+        L.append("")
+    lim = d.get("limites") or {}
+    ult = sorted(lim.items())[-3:]
+    L.append("⛔ Limite atingido: " + (", ".join(f"{datetime.fromisoformat(k):%d/%m} às {h}" for k, h in ult)
+                                       if ult else "nenhuma vez até agora ✅"))
+    erros = soma([k_hoje], "erro")
+    if erros:
+        L.append(f"⚠️ Erros hoje (sem conexão ou recusa): {erros}")
+    if d.get("modelo"):
+        L.append(f"<i>Modelo em uso: {esc(d['modelo'])}</i>")
+    if not VISAO.disponivel():
+        L.append("\n❌ A chave GEMINI_API_KEY não está configurada: o robô não está lendo fotos.")
+    L.append("\n<i>O limite diário zera por volta das 5h–6h (meia-noite no horário do Pacífico). "
+             "Limite exato da conta: aistudio.google.com/rate-limit</i>")
+    await update.effective_message.reply_text(limpar_texto("\n".join(L)), parse_mode=ParseMode.HTML,
+                                              disable_web_page_preview=True)
+
+
 def montar_app(token: str) -> Application:
     """Cria o robô com todos os comandos e botões (usado no PC e nas rodadas do GitHub)."""
     import sys as _sys
@@ -6989,6 +7038,13 @@ def montar_app(token: str) -> Application:
     app.add_handler(CommandHandler("pendencias", cmd_pendencias))
     app.add_handler(CommandHandler("configurar_keepbot", cmd_configurar_keepbot))
     app.add_handler(CommandHandler("configurar_conclusoes", cmd_configurar_conclusoes))
+    app.add_handler(CommandHandler("gemini_uso", cmd_gemini_uso))
+    VISAO.ARQ_USO = str(DADOS / "gemini_uso.json")  # contador de leituras do Gemini
+
+    async def _gemini_limite(texto):
+        if CFG.get("gestor_chat_id"):
+            await enviar(app.bot, CFG["gestor_chat_id"], texto)
+    VISAO.AO_LIMITE = _gemini_limite
     app.add_handler(CallbackQueryHandler(conc_botao, pattern=r"^cc\|"))
     app.add_handler(CommandHandler("resolver", cmd_resolver))
     app.add_handler(CommandHandler("excluir", cmd_excluir))

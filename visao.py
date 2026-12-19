@@ -24,6 +24,57 @@ _MODELO_OK: list[str] = []
 _PAUSA_ATE = [0.0]
 
 
+# ------------------------------------------------------------------ 19/12: contador de uso (/gemini_uso)
+ARQ_USO = None            # o bot define: DADOS / "gemini_uso.json"
+AO_LIMITE = None          # o bot define: async fn(texto) para avisar o gestor (1x por dia)
+
+
+def _registrar(resultado: str, modelo: str | None = None, tag: str = "outros"):
+    """resultado: ok | limite | erro. Conta por dia e por função."""
+    if not ARQ_USO:
+        return None
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        agora = datetime.now(ZoneInfo("America/Sao_Paulo"))
+        try:
+            d = json.loads(open(ARQ_USO, encoding="utf-8").read())
+        except Exception:
+            d = {}
+        dia = d.setdefault("dias", {}).setdefault(agora.date().isoformat(), {})
+        f = dia.setdefault(tag, {"ok": 0, "limite": 0, "erro": 0})
+        f[resultado] = f.get(resultado, 0) + 1
+        if modelo:
+            d["modelo"] = modelo
+        primeiro_limite = False
+        if resultado == "limite":
+            d.setdefault("limites", {})
+            if agora.date().isoformat() not in d["limites"]:
+                d["limites"][agora.date().isoformat()] = agora.strftime("%H:%M")
+                primeiro_limite = True
+        d["dias"] = dict(sorted(d["dias"].items())[-40:])
+        d["limites"] = dict(sorted((d.get("limites") or {}).items())[-40:])
+        with open(ARQ_USO, "w", encoding="utf-8") as fh:
+            json.dump(d, fh, ensure_ascii=False)
+        if primeiro_limite:
+            total = sum(x.get("ok", 0) for x in dia.values())
+            return f"⚠️ O Gemini recusou uma leitura por limite hoje às {agora:%H:%M}, depois de {total} leitura(s). " \
+                   "Se for o limite por minuto, volta em instantes; se for o diário, só depois das 5h–6h. " \
+                   "Enquanto isso o robô usa os botões e o digitar. Veja /gemini_uso."
+    except Exception:
+        log.info("Gemini: não consegui contar o uso", exc_info=True)
+    return None
+
+
+async def _contar(resultado: str, modelo: str | None = None, tag: str = "outros"):
+    aviso = _registrar(resultado, modelo, tag)
+    if aviso and AO_LIMITE:
+        try:
+            await AO_LIMITE(aviso)
+        except Exception:
+            pass
+
+
 def disponivel() -> bool:
     return bool((os.getenv("GEMINI_API_KEY") or "").strip())
 
@@ -39,14 +90,16 @@ def _json_da_resposta(txt: str):
         return None
 
 
-async def perguntar(foto: bytes, pergunta: str, mime: str = "image/jpeg", timeout: float = 40) -> dict | None:
+async def perguntar(foto: bytes, pergunta: str, mime: str = "image/jpeg", timeout: float = 40,
+                    tag: str = "outros") -> dict | None:
     """Manda a foto + pergunta e devolve o JSON da resposta (ou None)."""
     if not foto:
         return None
-    return await perguntar_partes([foto, pergunta], mime, timeout)
+    return await perguntar_partes([foto, pergunta], mime, timeout, tag=tag)
 
 
-async def perguntar_partes(partes: list, mime: str = "image/jpeg", timeout: float = 60) -> dict | None:
+async def perguntar_partes(partes: list, mime: str = "image/jpeg", timeout: float = 60,
+                          tag: str = "outros") -> dict | None:
     """19/12: várias fotos e textos intercalados (bytes = foto, str = texto)."""
     chave = (os.getenv("GEMINI_API_KEY") or "").strip()
     if not chave or time.time() < _PAUSA_ATE[0]:
@@ -67,23 +120,28 @@ async def perguntar_partes(partes: list, mime: str = "image/jpeg", timeout: floa
                 r = await cli.post(API.format(m=mod), json=corpo, headers={"x-goog-api-key": chave})
             except Exception as e:
                 log.info("Gemini: sem conexão (%s)", str(e)[:80])
+                await _contar("erro", tag=tag)
                 return None
             if r.status_code == 404:
                 continue  # modelo não existe mais: tenta o próximo
             if r.status_code == 429:
                 log.info("Gemini: limite gratuito atingido; pausa de 10 min")
                 _PAUSA_ATE[0] = time.time() + 600
+                await _contar("limite", mod, tag)
                 return None
             if r.status_code in (400, 401, 403):
                 log.warning("Gemini recusou (%s): %s", r.status_code, r.text[:160])
                 if r.status_code in (401, 403):
                     _PAUSA_ATE[0] = time.time() + 3600
+                await _contar("erro", mod, tag)
                 return None
             if r.status_code != 200:
                 log.info("Gemini: erro %s", r.status_code)
+                await _contar("erro", mod, tag)
                 return None
             if mod not in _MODELO_OK:
                 _MODELO_OK[:] = [mod]
+            await _contar("ok", mod, tag)
             try:
                 partes = r.json()["candidates"][0]["content"]["parts"]
                 return _json_da_resposta(" ".join(p.get("text", "") for p in partes))
@@ -104,7 +162,7 @@ P_RELOGIO = (
 
 async def ler_relogio(foto: bytes) -> dict | None:
     """{'dia','mes','ano','hora','certeza'} só quando a data foi lida com segurança."""
-    j = await perguntar(foto, P_RELOGIO)
+    j = await perguntar(foto, P_RELOGIO, tag="relogio")
     if not j or not j.get("tem_relogio") or not j.get("legivel"):
         return None
     try:
@@ -147,7 +205,7 @@ def _candidatos(inteiros: str, decimais: str) -> list[float]:
 async def ler_medidor(foto: bytes, nome: str, anterior: float | None = None) -> dict | None:
     """{'valor': float, 'consumo': float|None, 'certeza', 'confere': bool}.
     Com a leitura anterior, escolhe a interpretação que dá consumo positivo e mais plausível."""
-    j = await perguntar(foto, P_MEDIDOR.format(nome=nome))
+    j = await perguntar(foto, P_MEDIDOR.format(nome=nome), tag="medidor")
     if not j or not j.get("tem_medidor") or not j.get("legivel"):
         return None
     cands = _candidatos(j.get("inteiros"), j.get("decimais"))
@@ -174,7 +232,7 @@ P_OCORRENCIA = (
 
 
 async def descrever_ocorrencia(foto: bytes) -> str | None:
-    j = await perguntar(foto, P_OCORRENCIA)
+    j = await perguntar(foto, P_OCORRENCIA, tag="batidao")
     if not j or not j.get("problema_visivel"):
         return None
     d = (j.get("descricao") or "").strip().rstrip(".")
@@ -194,7 +252,7 @@ P_BAR = (
 async def classificar_bar(foto: bytes, opcoes: dict, texto: str = "") -> dict | None:
     """opcoes = {id: nome}. Devolve {'rotina','certeza','data','nao_conformes','resumo'} ou None."""
     lst = "\n".join(f"- {k}: {v}" for k, v in opcoes.items())
-    j = await perguntar(foto, P_BAR.format(opcoes=lst, texto=(texto or "")[:200].replace('"', "'")))
+    j = await perguntar(foto, P_BAR.format(opcoes=lst, texto=(texto or "")[:200].replace('"', "'")), tag="bar")
     if not j:
         return None
     rid = j.get("rotina")
@@ -215,7 +273,7 @@ P_PRINT_LK = (
 
 
 async def ler_print_leankeep(foto: bytes) -> dict | None:
-    j = await perguntar(foto, P_PRINT_LK)
+    j = await perguntar(foto, P_PRINT_LK, tag="print_leankeep")
     if not j or not j.get("eh_print_leankeep"):
         return None
     ats = [{"nome": str(a.get("nome", ""))[:120], "baixada": bool(a.get("baixada"))}
@@ -238,7 +296,7 @@ P_ITENS = (
 
 
 async def ler_itens(foto: bytes, rotina: str, texto: str = "") -> list[dict] | None:
-    j = await perguntar(foto, P_ITENS.format(rotina=rotina, texto=(texto or "")[:200].replace('"', "'")))
+    j = await perguntar(foto, P_ITENS.format(rotina=rotina, texto=(texto or "")[:200].replace('"', "'")), tag="bar_itens")
     if not j:
         return None
     out = []
@@ -270,7 +328,7 @@ async def identificar_resolucao(foto_nova: bytes, candidatos: list[dict]) -> dic
         "o problema. Diga também se o problema parece CORRIGIDO na foto nova. Se nenhuma bater, num=null. "
         "JSON: {\"num\": \"...\"|null, \"certeza\": \"alta\"|\"media\"|\"baixa\", \"corrigido\": true/false, "
         "\"motivo\": \"até 15 palavras\"}.")
-    j = await perguntar_partes(partes)
+    j = await perguntar_partes(partes, tag="conclusao")
     if not j:
         return None
     nums = {str(c["num"]) for c in candidatos}
