@@ -863,7 +863,17 @@ def seguimento(token: str, refresh: str | None, numero: str, status: str, descri
             lg._postback(lg.c("status"))
         except Exception as e:
             log.info("Leankeep antigo: postback do status falhou (%s); tentando AJAX", e)
-            lg._postback_async(lg.c("status"))
+            try:
+                lg._postback_async(lg.c("status"))
+            except Exception as e2:
+                # 19/12: nas ocorrências do batidão (dentro da auditoria) o Leankeep dá erro 5xx ao trocar o
+                # status no formulário. Reabre a correção limpa e grava com o status escolhido, sem o postback.
+                log.info("Leankeep antigo: AJAX do status também falhou (%s); reabrindo sem trocar pelo formulário", e2)
+                url_corr = url_correcao_pela_ocorrencia(base, query) or url_corr
+                lg = Legado(token, refresh, empresa_id, url_novo=url_corr, marca=("", "TipoAcaoCorretivaEmpresa"),
+                            campo=CAMPO_CORR)
+                lg.http = base.http
+                lg.abrir()
         lg.campos[lg.c("status")] = status
     # Solicitante e Executor são obrigatórios: trocar o status recarrega o formulário e pode apagá-los
     sem = [n for n, rep, campo, bt in (("Solicitante", "AcoesCorretivasEmitentesTableControlRepeater", "Emitente", "EmitenteAddButton"),
@@ -881,6 +891,9 @@ def seguimento(token: str, refresh: str | None, numero: str, status: str, descri
     dados["__EVENTTARGET"], dados["__EVENTARGUMENT"] = f"{lg.pre}$PageContent$SaveButton$_Button", ""
     r = lg.http.post(lg.action, data=dados, headers={"Referer": quote(lg.action, safe=":/?&=%#;+,@!$'()*~.-_")})
     r.raise_for_status()
+    if "ErrorPages" in str(r.url) or "ErrorPages/5xx" in r.text[:3000]:
+        raise RuntimeError("o Leankeep deu erro interno ao salvar a correção (página de erro 5xx). "
+                           "Nada foi gravado: confira a ocorrência no site.")
     alertas = re.findall(r"""alert\(\s*['"]([^'"]{3,200})['"]""", r.text)
     valid = [v for v in re.findall(r'(?is)<span[^>]+(?:Validator|error|erro)[^>]*>\s*([^<]{3,150})</span>', r.text)
              if v.strip()]
