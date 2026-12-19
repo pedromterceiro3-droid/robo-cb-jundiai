@@ -1,7 +1,7 @@
 """Tópicos no privado do gestor (recurso do Telegram "Threaded Mode", ligado no @BotFather).
 
 Cada aviso que o robô manda SOZINHO para o privado do gestor cai no tópico da sua área:
-❄️ Ar-condicionado · 🧰 Manutenção · 💼 Financeiro · 🍽️ Tagme · 🍹 Bar.
+❄️ Ar-condicionado · 🧰 Manutenção · 💼 Financeiro · 🍽️ Tagme · 🍹 Bar · 🔧 Seguimento.
 Respostas a comandos continuam no tópico onde o comando foi digitado.
 Se o Telegram recusar (modo de tópicos desligado, tópico apagado…), manda no privado normal.
 
@@ -23,6 +23,7 @@ AREAS = {
     "fin": "💼 Financeiro",
     "tagme": "🍽️ Tagme",
     "bar": "🍹 Bar",
+    "seg": "🔧 Seguimento",
 }
 MODULOS = {"ac_bot": "ar", "ac_local": "ar", "acsmart": "ar", "ac_imagem": "ar",
            "bar": "bar", "plano_bot": "fin", "plano_manut": "fin", "nfs_bot": "fin", "todo": "fin",
@@ -65,6 +66,8 @@ def area_do_chamador() -> str:
                     return "tagme"
                 if fn.startswith("ac_"):
                     return "ar"
+                if fn.startswith("sg_") or "seguimento" in fn:  # 19/12: lista de pendências de ocorrências
+                    return "seg"
                 return "manut"
         f = f.f_back
     return "manut"

@@ -31,7 +31,8 @@ SECOES = {
     ]),
     "oc": ("🚨 Ocorrências / Auditoria", [
         ("auditoria", "🧾 Auditoria da semana", None, False),
-        ("seguimento", "📌 Seguimento", "Número da ocorrência? (ex.: 31)", True),
+        ("ocorrencias_pendentes", "🔧 Todas as pendentes", None, False),
+        ("seguimento", "📌 Seguimento", "Número da ocorrência? (ex.: 31) – ou sem complemento = lista de pendentes", True),
         ("resolver", "✔️ Resolver ocorrência", "Número da ocorrência para resolver?", False),
         ("excluir", "🗑️ Excluir ocorrência", "Número da ocorrência para excluir?", False),
         ("reativar", "♻️ Reativar ocorrência", "Número da ocorrência para reativar?", False),

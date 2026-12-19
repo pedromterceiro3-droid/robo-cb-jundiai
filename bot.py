@@ -2239,6 +2239,97 @@ async def sg_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
                      "🔧 Outro seguimento", callback_data=f"sg|m|{ident}")]]))
 
 
+def sg_lista_dados():
+    """19/12: todas as ocorrências pendentes do robô, em 3 grupos."""
+    hoje_ = datetime.now(FUSO).date()
+    fora, no_lk, resolv = [], [], []
+    for o in oc_dados()["itens"].values():
+        lk = o.get("leankeep") or {}
+        st = lk.get("status") or ("Gerado O.S" if lk.get("numero") else "")
+        if st in ("Solucionada", "Excluída no Leankeep") or o.get("excluida"):
+            continue
+        try:
+            dias = (hoje_ - datetime.fromisoformat(o["criada"]).date()).days
+        except Exception:
+            dias = None
+        o = dict(o, _dias=dias, _st=st)
+        if o.get("resolvida"):
+            if lk.get("numero"):
+                resolv.append(o)  # a equipe resolveu, mas no Leankeep ainda não está Solucionada
+        elif lk.get("numero"):
+            no_lk.append(o)
+        else:
+            fora.append(o)
+    ordem = lambda lst: sorted(lst, key=lambda o: -(o.get("_dias") or 0))
+    return ordem(resolv), ordem(no_lk), ordem(fora)
+
+
+def sg_lista_texto_kb():
+    resolv, no_lk, fora = sg_lista_dados()
+    idade = lambda o: (f" · <i>há {o['_dias']} dia(s)</i>" if o.get("_dias") else " · <i>hoje</i>")
+    desc = lambda o: esc((o.get("texto") or "só foto")[:45])
+    L = [f"🔧 <b>Ocorrências pendentes</b> ({datetime.now(FUSO):%d/%m %H:%M})",
+         f"Total: <b>{len(resolv) + len(no_lk) + len(fora)}</b>", ""]
+    bts = []
+    if resolv:
+        L.append(f"✅ <b>Resolvidas pela equipe – falta dar Solucionada no Leankeep ({len(resolv)})</b>")
+        for o in resolv[:20]:
+            L.append(f"• #{o['num']} {esc(o['leankeep']['numero'])} · {desc(o)}{idade(o)}")
+            bts.append(InlineKeyboardButton(f"✅ #{o['num']} {o['leankeep']['numero']}"[:30], callback_data=f"sg|m|{o['num']}"))
+        L.append("")
+    if no_lk:
+        L.append(f"📌 <b>No Leankeep, aguardando solução ({len(no_lk)})</b>")
+        for o in no_lk[:30]:
+            L.append(f"• #{o['num']} {esc(o['leankeep']['numero'])} · {esc(o['_st'])} · {desc(o)}{idade(o)}")
+            bts.append(InlineKeyboardButton(f"🔧 #{o['num']} {o['leankeep']['numero']}"[:30], callback_data=f"sg|m|{o['num']}"))
+        L.append("")
+    if fora:
+        L.append(f"📤 <b>Ainda fora do Leankeep ({len(fora)})</b>")
+        for o in fora[:20]:
+            L.append(f"• #{o['num']} · {desc(o)}{idade(o)}")
+            bts.append(InlineKeyboardButton(f"📤 #{o['num']} registrar"[:30], callback_data=f"lk|g|{o['num']}"))
+        L.append("")
+    if not (resolv or no_lk or fora):
+        L.append("Nenhuma ocorrência pendente. 🎉")
+    else:
+        L.append("<i>Toque numa ocorrência para dar seguimento (ou registrar no Leankeep).</i>")
+    linhas = [bts[i:i + 2] for i in range(0, min(len(bts), 60), 2)]
+    linhas.append([InlineKeyboardButton("🔄 Atualizar", callback_data="sgl|r"),
+                   InlineKeyboardButton("⬅️ Menu", callback_data="mn|v")])
+    txt = "\n".join(L)
+    if len(txt) > 4000:
+        txt = txt[:3950].rsplit("\n", 1)[0] + "\n…"
+    return txt, InlineKeyboardMarkup(linhas)
+
+
+async def sg_lista_enviar(bot, chat=None, thread=None):
+    """Manda a lista; sem chat, vai ao privado do gestor (tópico 🔧 Seguimento)."""
+    txt, kb = sg_lista_texto_kb()
+    await enviar(bot, chat or CFG.get("gestor_chat_id"), txt, reply_markup=kb,
+                 **({"message_thread_id": thread} if thread else {}))
+
+
+async def sg_lista_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not _eh_gestor(update):
+        await q.answer("Só o gestor.", show_alert=True)
+        return
+    txt, kb = sg_lista_texto_kb()
+    try:
+        await q.edit_message_text(limpar_texto(txt), parse_mode=ParseMode.HTML, reply_markup=kb)
+        await q.answer("Atualizado")
+    except Exception:
+        await q.answer("Já está atualizado")
+
+
+async def cmd_ocorrencias_pendentes(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _eh_gestor(update):
+        await update.effective_message.reply_text("Só o gestor pode usar este comando.")
+        return
+    m = update.effective_message
+    await sg_lista_enviar(context.bot, m.chat.id, m.message_thread_id if m.is_topic_message else None)
+
+
 async def cmd_seguimento(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/seguimento 31  ou  /seguimento D171431  (sem número: lista as que estão no Leankeep e não solucionadas)."""
     if not _eh_gestor(update):
@@ -2246,6 +2337,10 @@ async def cmd_seguimento(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if context.args:
         await sg_menu(context.bot, update.effective_chat.id, context.args[0])
+        return
+    if True:  # 19/12: sem número mostra a lista completa de pendentes
+        m = update.effective_message
+        await sg_lista_enviar(context.bot, m.chat.id, m.message_thread_id if m.is_topic_message else None)
         return
     abertas = sorted([o for o in oc_dados()["itens"].values()
                       if (o.get("leankeep") or {}).get("numero")
@@ -2625,7 +2720,11 @@ async def oc_publicar_lista(context: ContextTypes.DEFAULT_TYPE):
     if c:
         await oc_enviar_lista(context.bot, c, t or None)
     if CFG.get("gestor_chat_id"):
-        await oc_enviar_lista(context.bot, CFG["gestor_chat_id"])
+        try:  # 19/12: no privado vai a lista completa, no tópico 🔧 Seguimento
+            await sg_lista_enviar(context.bot)
+        except Exception:
+            log.warning("Lista de seguimento falhou; mando a antiga", exc_info=True)
+            await oc_enviar_lista(context.bot, CFG["gestor_chat_id"])
 
 
 async def cmd_configurar_ocorrencias(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -6775,6 +6874,8 @@ def montar_app(token: str) -> Application:
     app.add_handler(CallbackQueryHandler(lk_botao, pattern=r"^lk\|"))
     app.add_handler(CommandHandler("auditoria", cmd_auditoria))
     app.add_handler(CommandHandler("seguimento", cmd_seguimento))
+    app.add_handler(CommandHandler(["ocorrencias_pendentes", "pendentes_ocorrencias"], cmd_ocorrencias_pendentes))
+    app.add_handler(CallbackQueryHandler(sg_lista_botao, pattern=r"^sgl\|"))
     app.add_handler(CommandHandler("relatorio", cmd_relatorio))
     app.add_handler(CommandHandler("baixar", cmd_baixar))
     app.add_handler(CallbackQueryHandler(ag_botao, pattern=r"^ag\|"))
