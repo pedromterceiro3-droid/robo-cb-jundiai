@@ -656,6 +656,59 @@ async def botao_feito(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ---------------- resumo diário ----------------
+def _resumo_secoes(dia: date) -> list[str]:
+    """19/12: blocos extras do resumo da manhã (bar, fechamento, ocorrências, ar). Cada um isolado."""
+    L = []
+    try:  # bar: rotinas diárias de ontem
+        d = BAR.dados()
+        diarias = [r for r in BAR.rotinas() if r.get("tipo") == "diaria"]
+        falta = [r.get("nome_curto", r["nome"]) for r in diarias if not BAR.entregas(d, r["id"], dia.isoformat())]
+        if diarias:
+            L.append(f"🍹 <b>Bar</b>: {len(diarias) - len(falta)}/{len(diarias)} rotinas diárias entregues"
+                     + (" ✅" if not falta else "\n   ❌ faltou: " + ", ".join(esc(x) for x in falta)))
+    except Exception:
+        log.info("Resumo: bar falhou", exc_info=True)
+    try:  # fechamento: relógios conferidos
+        if CFG.get("fech_grupo_chat_id"):
+            h = ler(ARQ_FECH_HIST, {}).get(dia.isoformat()) or []
+            if not h:
+                L.append("🔒 <b>Fechamento</b>: ❌ ninguém conferiu a data dos relógios")
+            elif all(x["ok"] for x in h):
+                x = h[-1]
+                L.append(f"🔒 <b>Fechamento</b>: relógios com data certa ✅ ({esc(x['quem'])} {x['em']})")
+            else:
+                errados = [x for x in h if not x["ok"]]
+                L.append(f"🔒 <b>Fechamento</b>: ⚠️ relógio com data errada ({', '.join(esc(x['mostrado']) for x in errados)})"
+                         + (" – depois corrigido ✅" if h[-1]["ok"] else ""))
+    except Exception:
+        log.info("Resumo: fechamento falhou", exc_info=True)
+    try:  # ocorrências
+        itens = list(oc_dados()["itens"].values())
+        novas = [o for o in itens if str(o.get("criada", ""))[:10] == dia.isoformat()]
+        resolv = [o for o in itens if str((o.get("resolvida") or {}).get("em", ""))[:10] == dia.isoformat()]
+        abertas = [o for o in itens if not o.get("resolvida") and not o.get("excluida")]
+        L.append(f"🚨 <b>Ocorrências</b>: {len(novas)} nova(s), {len(resolv)} resolvida(s) · "
+                 f"<b>{len(abertas)}</b> em aberto")
+    except Exception:
+        log.info("Resumo: ocorrências falhou", exc_info=True)
+    try:  # ar-condicionado
+        import ac_bot as ACB
+        r = ACB.B and ler(ACB._arq("ac_rel_hist.json"), {}).get(dia.isoformat())
+        if r and r.get("u"):
+            total = sum(x["seg"] for x in r["u"].values()) / 3600
+            extra = ""
+            if r.get("mud"):
+                nomes = dict(ACB.ORIGEM_NOME, varredura="varredura 23:30")
+                usos = [f"{nomes.get(k, k)} {v}" for k, v in r["mud"].items() if k in ("turbo", "eco", "livre", "varredura")]
+                extra = (" · " + ", ".join(usos)) if usos else ""
+            erros = len(r.get("erros") or {})
+            L.append(f"❄️ <b>Ar</b>: {total:.0f} h de aparelho ligado{extra}"
+                     + (f" · 🔴 {erros} aparelho(s) com erro" if erros else ""))
+    except Exception:
+        log.info("Resumo: ar falhou", exc_info=True)
+    return L
+
+
 async def resumo(context: ContextTypes.DEFAULT_TYPE):
     bot = context.bot
     # resumo de manhã (antes das 12h) fala do dia anterior; à noite, do próprio dia
@@ -685,6 +738,11 @@ async def resumo(context: ContextTypes.DEFAULT_TYPE):
             linhas.append(f"✅ {esc(cob['nome'])} — {esc(f['por'])} às {esc(f['as'])}" if f
                           else f"❌ {esc(cob['nome'])} — não confirmado")
         txt = "\n".join(linhas)
+    if CFG.get("resumo_completo", True) and dia < hoje():  # 19/12: resumo da manhã com todas as áreas
+        extras = _resumo_secoes(dia)
+        if extras:
+            txt = txt.replace("📊 <b>Resumo", "🧰 <b>Leankeep", 1)
+            txt = (f"☀️ <b>Bom dia! Resumo de ontem ({dia:%d/%m})</b>\n\n" + txt + "\n\n" + "\n".join(extras))
     await enviar(bot, CFG.get("gestor_chat_id"), txt)
 
 
@@ -2974,6 +3032,55 @@ ULTIMO_OBRIGADO: dict = {}
 ALBUNS_LK: dict = {}
 
 
+def cobrancas_do_print(nomes: list[str]) -> list:
+    """19/12: cobranças de hoje cujas palavras (as mesmas usadas para achar as atividades no Leankeep)
+    ou apelidos aparecem nos nomes lidos no print."""
+    t = " " + " ".join(re.sub(r"[^A-Z0-9 ]", " ", normalizar(" | ".join(nomes))).split()) + " "
+    achou = []
+    for cob in CFG.get("cobrancas", []):
+        if cob.get("so_gestor") or not roda_hoje(cob, data_ref(cob)):
+            continue
+        termos = [x for x in (cob.get("palavras") or []) + (cob.get("apelidos") or []) if len(x) >= 3]
+        if any(" " + " ".join(re.sub(r"[^A-Z0-9 ]", " ", normalizar(x)).split()) in t for x in termos):
+            achou.append(cob)
+    return achou
+
+
+async def _lk_ler_print(bot, msg, ja: list):
+    """19/12: se a foto é um print do Leankeep, vê quais atividades aparecem baixadas e dá baixa
+    (declarada) nas cobranças correspondentes; avisa se o print mostra pendência ou outro dia."""
+    try:
+        f = await bot.get_file(msg.photo[-1].file_id)
+        r = await VISAO.ler_print_leankeep(bytes(await f.download_as_bytearray()))
+        if not r:
+            return
+        baixadas = [a["nome"] for a in r["atividades"] if a["baixada"]]
+        pendentes = [a["nome"] for a in r["atividades"] if not a["baixada"]]
+        cobs = cobrancas_do_print(baixadas) if baixadas else []
+        quem = msg.from_user.full_name if msg.from_user else "?"
+        novas = [c for c in cobs if c not in ja and not declarada(c)]
+        for c in novas:
+            declarar(c, quem, "print lido pelo robô")
+        L = []
+        if novas:
+            L.append("🤖 No print: " + ", ".join(f"<b>{esc(c['nome'])}</b>" for c in novas) + " baixado ✅")
+        if pendentes and not baixadas:
+            L.append("⚠️ No print ainda aparece <b>pendente</b>: " + ", ".join(esc(x) for x in pendentes[:6]))
+        if r.get("data"):
+            try:
+                dd = datetime.strptime(r["data"], "%d/%m/%Y").date()
+                if abs((dd - hoje()).days) > 1:
+                    L.append(f"📅 O print é de <b>{dd:%d/%m/%Y}</b>, não de hoje.")
+            except ValueError:
+                pass
+        if L:
+            await enviar(bot, msg.chat.id, "\n".join(L),
+                         message_thread_id=msg.message_thread_id if msg.is_topic_message else None,
+                         reply_to_message_id=msg.message_id)
+    except Exception:
+        log.info("Leankeep: leitura do print falhou", exc_info=True)
+
+
 def _album_repetido(msg) -> bool:
     g = msg.media_group_id
     if not g:
@@ -3256,6 +3363,8 @@ async def mensagem_grupo(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 novas = [c for c in cobs if not declarada(c)]
                 for c in novas:
                     declarar(c, msg.from_user.full_name if msg.from_user else "?", "postou foto")
+                if VISAO.disponivel() and dcfg().get("ler_print", True):  # 19/12: lê o print do Leankeep
+                    asyncio.create_task(_lk_ler_print(context.bot, msg, cobs))
                 # toda foto é uma contribuição: reage e agradece (álbum: só na 1ª foto)
                 if not _album_repetido(msg):
                     await agradecer_lk(context.bot, msg, cobs)
@@ -4505,6 +4614,7 @@ async def lembrete_relogio(context: ContextTypes.DEFAULT_TYPE):
 
 # --- conferência da data do relógio nas fotos do fechamento ---
 ARQ_FECH_PERG = DADOS / "fech_relogio.json"
+ARQ_FECH_HIST = DADOS / "fech_hist.json"
 _FECH_ALBUNS: dict = {}
 
 
@@ -4553,6 +4663,14 @@ async def _fech_avaliar(dia: date, quem: str, responder, context) -> None:
     # só a DATA importa (é o que a auditoria pontua). O fechamento passa da meia-noite: até as 3h vale ontem também.
     certas = {agora.date()} | ({agora.date() - timedelta(days=1)} if agora.hour < 3 else set())
     mostrado = f"{dia:%d/%m/%Y}"
+    try:  # 19/12: histórico para o resumo diário (o fechamento da noite vale para o dia que começou)
+        h = ler(ARQ_FECH_HIST, {})
+        base = (agora - timedelta(hours=4)).date().isoformat()
+        h.setdefault(base, []).append({"quem": quem, "em": agora.strftime("%H:%M"), "mostrado": mostrado,
+                                      "ok": dia in certas})
+        gravar(ARQ_FECH_HIST, dict(sorted(h.items())[-20:]))
+    except Exception:
+        pass
     if dia in certas:
         await responder(limpar_texto(f"✅ <b>Data do relógio certa</b>: {mostrado}. Valeu, {esc(quem)}!"))
         return

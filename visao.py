@@ -191,3 +191,49 @@ async def classificar_bar(foto: bytes, opcoes: dict, texto: str = "") -> dict | 
     nc = [str(x)[:80] for x in (j.get("nao_conformes") or []) if str(x).strip()][:8]
     return {"rotina": rid, "certeza": j.get("certeza"), "data": j.get("data_no_documento"),
             "nao_conformes": nc, "resumo": (j.get("resumo") or "")[:120]}
+
+
+# ------------------------------------------------------------------ print da baixa no Leankeep
+P_PRINT_LK = (
+    "A imagem pode ser um PRINT (captura de tela) ou foto da tela do aplicativo/site Leankeep (gestão de "
+    "manutenção) mostrando atividades/checklists. Se for, liste os nomes dos planos/atividades que aparecem "
+    "e diga se aparecem como baixadas/realizadas/concluídas ou ainda pendentes, e a data mostrada. "
+    "JSON: {\"eh_print_leankeep\": true/false, \"atividades\": [{\"nome\": \"...\", \"baixada\": true/false}], "
+    "\"data\": \"dd/mm/aaaa\"|null}. No máximo 15 atividades.")
+
+
+async def ler_print_leankeep(foto: bytes) -> dict | None:
+    j = await perguntar(foto, P_PRINT_LK)
+    if not j or not j.get("eh_print_leankeep"):
+        return None
+    ats = [{"nome": str(a.get("nome", ""))[:120], "baixada": bool(a.get("baixada"))}
+           for a in (j.get("atividades") or []) if isinstance(a, dict) and a.get("nome")][:15]
+    if not ats:
+        return None
+    return {"atividades": ats, "data": j.get("data")}
+
+
+# ------------------------------------------------------------------ itens e quantidades (desperdício, contagens)
+P_ITENS = (
+    "Foto postada no bar de um restaurante, rotina: {rotina}. Legenda: \"{texto}\".\n"
+    "Leia os itens e as quantidades que aparecem (etiquetas, garrafas contadas, visor da balança, papel ou "
+    "planilha escrita à mão). Use a legenda para saber o produto quando a foto só mostra a balança. Não "
+    "invente: se não der para ler um número, não inclua o item. JSON: {{\"itens\": [{{\"item\": \"...\", "
+    "\"quantidade\": número, \"unidade\": \"kg|g|L|ml|un|garrafa|dose|...\"}}], \"observacao\": \"até 15 palavras\"}}. "
+    "No máximo 40 itens.")
+
+
+async def ler_itens(foto: bytes, rotina: str, texto: str = "") -> list[dict] | None:
+    j = await perguntar(foto, P_ITENS.format(rotina=rotina, texto=(texto or "")[:200].replace('"', "'")))
+    if not j:
+        return None
+    out = []
+    for x in (j.get("itens") or [])[:40]:
+        try:
+            q = float(str(x.get("quantidade")).replace(",", "."))
+        except Exception:
+            continue
+        nome = str(x.get("item") or "").strip()[:80]
+        if nome:
+            out.append({"item": nome, "quantidade": q, "unidade": str(x.get("unidade") or "")[:12]})
+    return out or None

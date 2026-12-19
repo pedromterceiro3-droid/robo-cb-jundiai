@@ -765,6 +765,10 @@ async def on_mensagem(update: Update, context) -> bool:
         if texto0:
             await complemento(context.bot, msg, cands, texto0)
         return True
+    if msg.photo and chave in (cfg().get("ler_itens_topicos") or ["desperdicio", "contagens"]) \
+            and B.VISAO.disponivel() and cfg().get("ler_foto", True):
+        import asyncio  # 19/12: lê itens e quantidades da foto (cada foto do álbum também)
+        asyncio.create_task(_ler_itens_foto(context.bot, msg, chave, cands, texto0))
     if msg.media_group_id:  # álbum: só a 1ª foto conta
         d = dados()
         if msg.media_group_id in d.get("albuns", {}):
@@ -867,6 +871,112 @@ async def _sugerir_pela_foto(bot, msg, pergunta, cands, botoes, texto):
                            reply_to_message_id=msg.message_id)
     except Exception:
         B.log.info("Bar: leitura da foto falhou", exc_info=True)
+
+
+async def _ler_itens_foto(bot, msg, chave, cands, texto):
+    """19/12: desperdício/contagens – anota item e quantidade lidos na foto (vão para a /bar_planilha)."""
+    try:
+        f = await bot.get_file(msg.photo[-1].file_id)
+        nome_rot = " / ".join(r["nome"] for r in cands)
+        itens = await B.VISAO.ler_itens(bytes(await f.download_as_bytearray()), nome_rot, texto)
+        if not itens:
+            return
+        quando = msg.date.astimezone(B.FUSO) if msg.date else datetime.now(B.FUSO)
+        d = dados()
+        d.setdefault("itens_lidos", []).append({
+            "em": quando.isoformat(timespec="minutes"), "topico": chave,
+            "quem": msg.from_user.full_name if msg.from_user else "?", "link": link_msg(msg),
+            "texto": (texto or "")[:200], "itens": itens})
+        corte = (quando - timedelta(days=120)).isoformat()
+        d["itens_lidos"] = [x for x in d["itens_lidos"] if x["em"] >= corte]
+        gravar(d)
+        fmt = lambda q: (f"{q:.3f}".rstrip("0").rstrip(".")).replace(".", ",")
+        L = ["🤖 <b>Anotei da foto</b>:"] + [f"• {B.esc(x['item'])}: <b>{fmt(x['quantidade'])}</b> {B.esc(x['unidade'])}"
+                                            for x in itens[:15]]
+        if len(itens) > 15:
+            L.append(f"• … e mais {len(itens) - 15}")
+        L.append("<i>Vai para a planilha do bar (/bar_planilha). Se algo estiver errado, avise o gestor.</i>")
+        await B.enviar(bot, msg.chat.id, "\n".join(L),
+                       message_thread_id=msg.message_thread_id if msg.is_topic_message else None,
+                       reply_to_message_id=msg.message_id)
+    except Exception:
+        B.log.info("Bar: leitura de itens da foto falhou", exc_info=True)
+
+
+def planilha_itens(regs: list[dict]) -> bytes:
+    import io
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    nomes = cfg().get("nomes_topicos", {}) or {}
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Itens lidos"
+    cab = ["Data", "Hora", "Tópico", "Item", "Quantidade", "Unidade", "Quem postou", "Legenda", "Link da foto"]
+    ws.append(cab)
+    for c in ws[1]:
+        c.font = Font(name="Arial", bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="1F4E78")
+    for r in regs:
+        dt = datetime.fromisoformat(r["em"])
+        for x in r["itens"]:
+            ws.append([dt.date(), dt.strftime("%H:%M"), nomes.get(r["topico"], r["topico"]), x["item"],
+                       x["quantidade"], x["unidade"], r["quem"], r.get("texto", ""), r.get("link", "")])
+    for row in ws.iter_rows(min_row=2):
+        row[0].number_format = "DD/MM/YYYY"
+        row[4].number_format = "#,##0.###"
+        for c in row:
+            c.font = Font(name="Arial")
+    # resumo por item (soma por tópico, item e unidade)
+    rs = wb.create_sheet("Totais por item")
+    rs.append(["Tópico", "Item", "Unidade", "Total", "Vezes"])
+    for c in rs[1]:
+        c.font = Font(name="Arial", bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="1F4E78")
+    n = ws.max_row
+    vistos = []
+    for r in regs:
+        for x in r["itens"]:
+            k = (nomes.get(r["topico"], r["topico"]), x["item"], x["unidade"])
+            if k not in vistos:
+                vistos.append(k)
+    for i, (t, it, un) in enumerate(sorted(vistos), start=2):
+        rs.append([t, it, un,
+                   f"=SUMIFS('Itens lidos'!$E$2:$E${n},'Itens lidos'!$C$2:$C${n},A{i},'Itens lidos'!$D$2:$D${n},B{i},'Itens lidos'!$F$2:$F${n},C{i})",
+                   f"=COUNTIFS('Itens lidos'!$C$2:$C${n},A{i},'Itens lidos'!$D$2:$D${n},B{i},'Itens lidos'!$F$2:$F${n},C{i})"])
+        rs.cell(i, 4).number_format = "#,##0.###"
+    for row in rs.iter_rows(min_row=2):
+        for c in row:
+            c.font = Font(name="Arial")
+    for w, larg in ((ws, [11, 7, 22, 32, 11, 9, 22, 36, 40]), (rs, [22, 32, 9, 11, 8])):
+        for j, l in enumerate(larg):
+            w.column_dimensions[chr(65 + j)].width = l
+        w.freeze_panes = "A2"
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+async def cmd_bar_planilha(update: Update, context):
+    """/bar_planilha [dias] – planilha dos itens lidos nas fotos de desperdício e contagens (padrão: 7 dias)."""
+    if not B._eh_gestor(update):
+        await update.effective_message.reply_text("Só o gestor pode usar /bar_planilha.")
+        return
+    try:
+        dias = int(context.args[0]) if context.args else 7
+    except ValueError:
+        dias = 7
+    desde = (datetime.now(B.FUSO) - timedelta(days=dias)).isoformat()
+    regs = [r for r in dados().get("itens_lidos", []) if r["em"] >= desde]
+    if not regs:
+        await update.effective_message.reply_text(
+            f"Ainda não tenho itens lidos de fotos nos últimos {dias} dias (desperdício e contagens).")
+        return
+    import io
+    n = sum(len(r["itens"]) for r in regs)
+    await context.bot.send_document(
+        update.effective_chat.id, io.BytesIO(planilha_itens(regs)),
+        filename=f"bar_itens_{datetime.now(B.FUSO):%Y%m%d}.xlsx",
+        caption=f"🍹 Itens lidos nas fotos – últimos {dias} dias: {len(regs)} foto(s), {n} item(ns).")
 
 
 async def lembrar_classificacao(bot, d, agora):
@@ -1165,6 +1275,7 @@ def registrar_handlers(app):
     app.add_handler(CommandHandler("topico_bar", cmd_topico_bar))
     app.add_handler(CallbackQueryHandler(botao_palavra, pattern=r"^bp\|"))
     app.add_handler(CommandHandler("bar", cmd_bar))
+    app.add_handler(CommandHandler("bar_planilha", cmd_bar_planilha))
     app.add_handler(CommandHandler("farol", cmd_farol))
     app.add_handler(CallbackQueryHandler(botao_classificar, pattern=r"^bc\|"))
     app.add_handler(CallbackQueryHandler(botao_quinzena, pattern=r"^bq\|"))
