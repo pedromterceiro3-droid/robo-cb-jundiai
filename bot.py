@@ -2203,6 +2203,16 @@ async def sg_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             _lk_chamar, legado.seguimento, numero, cod, desc, foto, datetime.now(FUSO).replace(tzinfo=None)), 240)
     except Exception as ex:
         log.exception("Seguimento no Leankeep falhou")
+        try:  # 19/12: manda ao gestor o pedaço da página do Leankeep, para ajustar a busca da ocorrência
+            if "não achei a ocorrência" in str(ex) and legado.ULTIMO_DIAG and CFG.get("gestor_chat_id"):
+                with open(legado.ULTIMO_DIAG[0], "rb") as fdiag:
+                    await context.bot.send_document(
+                        CFG["gestor_chat_id"], fdiag, filename=os.path.basename(legado.ULTIMO_DIAG[0]),
+                        caption="🔧 Diagnóstico para o Claude: pedaço da página do Leankeep onde a ocorrência "
+                                "aparece. Mande este arquivo no chat com o Claude.")
+                legado.ULTIMO_DIAG.clear()
+        except Exception:
+            log.info("Seguimento: não consegui mandar o diagnóstico", exc_info=True)
         await enviar(context.bot, q.message.chat.id,
                      f"⚠️ <b>Não consegui gravar o seguimento da {esc(rot)}.</b>\n{esc(str(ex)[:400])}\n\n"
                      f"<i>Confira a ocorrência no Leankeep antes de tentar de novo.</i>",

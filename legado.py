@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import uuid
 from datetime import datetime
@@ -691,13 +692,38 @@ CAMPO_CORR = {"status": PC + "TipoAcaoCorretivaEmpresa", "inicio": PC + "Inicio"
 
 
 def _codigo_no_html(html: str, numero: str) -> str | None:
-    """Acha o link de edição da linha que tem o número (o link vem ANTES do número, na mesma linha)."""
+    """Acha o link de edição da linha que tem o número. Normalmente o link vem ANTES do número, na mesma
+    linha; 19/12: aceita também o link DEPOIS do número, com &amp; e com Anomalias= no meio da query
+    (as ocorrências que vêm do batidão/auditoria, ex.: M172207, não seguiam o padrão)."""
+    pad = re.compile(r"EditAnomaliasPage\.aspx\?([^'\"\s<>]*?Anomalias(?:=|%3[dD])[^'\"\s<>]+?)(?:&#39;|'|\"|\s|<|>)")
     for m in re.finditer(re.escape(numero), html):
-        trecho = html[max(0, m.start() - 4000):m.start()]
-        links = list(re.finditer(r"EditAnomaliasPage\.aspx\?(Anomalias=[^'\"\s<]+?)(?:&#39;|'|\"|\s|<)", trecho))
+        antes = html[max(0, m.start() - 4000):m.start()]
+        links = list(pad.finditer(antes))
         if links:
-            return unescape(links[-1].group(1))  # "Anomalias=...&RedirectStyle=...&Target=..."
+            return unescape(unescape(links[-1].group(1)))  # "Anomalias=...&RedirectStyle=...&Target=..."
+        depois = html[m.end():m.end() + 2500]
+        fim_linha = depois.find("</tr>")
+        links = list(pad.finditer(depois[:fim_linha] if fim_linha > 0 else depois))
+        if links:
+            return unescape(unescape(links[0].group(1)))
     return None
+
+
+ULTIMO_DIAG: list = []  # 19/12: [caminho do arquivo] com o pedaço da página quando a ocorrência não é achada
+
+
+def _guardar_diag(html: str, numero: str):
+    try:
+        import tempfile
+        i = html.find(numero)
+        trecho = html[max(0, i - 5000):i + 3000] if i >= 0 else html[:8000]
+        trecho = re.sub(r'(name="__[A-Z]+"[^>]*value=")[^"]{200,}"', r'\1…"', trecho)
+        caminho = os.path.join(tempfile.gettempdir(), f"leankeep_ocorrencia_{numero}.html")
+        with open(caminho, "w", encoding="utf-8") as f:
+            f.write(trecho)
+        ULTIMO_DIAG[:] = [caminho]
+    except Exception:
+        pass
 
 
 def codigo_ocorrencia(lg: "Legado", numero: str) -> str:
@@ -731,6 +757,7 @@ def codigo_ocorrencia(lg: "Legado", numero: str) -> str:
     cod = _codigo_no_html(pagina0, numero)  # às vezes já está na 1ª página
     if cod:
         return cod
+    _guardar_diag(r2.text if 'r2' in locals() else pagina0, numero)
     raise RuntimeError(f"não achei a ocorrência {numero} no Painel de Ocorrências do Leankeep "
                        f"({' | '.join(diag)[:300]})")
 
