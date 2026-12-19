@@ -765,7 +765,7 @@ async def on_mensagem(update: Update, context) -> bool:
         if texto0:
             await complemento(context.bot, msg, cands, texto0)
         return True
-    if msg.photo and chave in (cfg().get("ler_itens_topicos") or ["desperdicio", "contagens"]) \
+    if msg.photo and chave in (cfg().get("ler_itens_topicos") or ["desperdicio", "contagens", "producao"]) \
             and B.VISAO.disponivel() and cfg().get("ler_foto", True):
         import asyncio  # 19/12: lê itens e quantidades da foto (cada foto do álbum também)
         asyncio.create_task(_ler_itens_foto(context.bot, msg, chave, cands, texto0))
@@ -874,7 +874,7 @@ async def _sugerir_pela_foto(bot, msg, pergunta, cands, botoes, texto):
 
 
 async def _ler_itens_foto(bot, msg, chave, cands, texto):
-    """19/12: desperdício/contagens – anota item e quantidade lidos na foto (vão para a /bar_planilha)."""
+    """19/12: desperdício/contagens/produção – anota item e quantidade lidos na foto (vão para a /bar_planilha)."""
     try:
         f = await bot.get_file(msg.photo[-1].file_id)
         nome_rot = " / ".join(r["nome"] for r in cands)
@@ -892,6 +892,7 @@ async def _ler_itens_foto(bot, msg, chave, cands, texto):
         gravar(d)
         fmt = lambda q: (f"{q:.3f}".rstrip("0").rstrip(".")).replace(".", ",")
         L = ["🤖 <b>Anotei da foto</b>:"] + [f"• {B.esc(x['item'])}: <b>{fmt(x['quantidade'])}</b> {B.esc(x['unidade'])}"
+                                            + (f" · validade {B.esc(x['validade'])}" if x.get("validade") else "")
                                             for x in itens[:15]]
         if len(itens) > 15:
             L.append(f"• … e mais {len(itens) - 15}")
@@ -911,7 +912,8 @@ def planilha_itens(regs: list[dict]) -> bytes:
     wb = Workbook()
     ws = wb.active
     ws.title = "Itens lidos"
-    cab = ["Data", "Hora", "Tópico", "Item", "Quantidade", "Unidade", "Quem postou", "Legenda", "Link da foto"]
+    cab = ["Data", "Hora", "Tópico", "Item", "Quantidade", "Unidade", "Quem postou", "Legenda", "Link da foto",
+           "Validade"]
     ws.append(cab)
     for c in ws[1]:
         c.font = Font(name="Arial", bold=True, color="FFFFFF")
@@ -920,7 +922,8 @@ def planilha_itens(regs: list[dict]) -> bytes:
         dt = datetime.fromisoformat(r["em"])
         for x in r["itens"]:
             ws.append([dt.date(), dt.strftime("%H:%M"), nomes.get(r["topico"], r["topico"]), x["item"],
-                       x["quantidade"], x["unidade"], r["quem"], r.get("texto", ""), r.get("link", "")])
+                       x["quantidade"], x["unidade"], r["quem"], r.get("texto", ""), r.get("link", ""),
+                       x.get("validade") or ""])
     for row in ws.iter_rows(min_row=2):
         row[0].number_format = "DD/MM/YYYY"
         row[4].number_format = "#,##0.###"
@@ -947,7 +950,7 @@ def planilha_itens(regs: list[dict]) -> bytes:
     for row in rs.iter_rows(min_row=2):
         for c in row:
             c.font = Font(name="Arial")
-    for w, larg in ((ws, [11, 7, 22, 32, 11, 9, 22, 36, 40]), (rs, [22, 32, 9, 11, 8])):
+    for w, larg in ((ws, [11, 7, 22, 32, 11, 9, 22, 36, 40, 12]), (rs, [22, 32, 9, 11, 8])):
         for j, l in enumerate(larg):
             w.column_dimensions[chr(65 + j)].width = l
         w.freeze_panes = "A2"
@@ -957,7 +960,7 @@ def planilha_itens(regs: list[dict]) -> bytes:
 
 
 async def cmd_bar_planilha(update: Update, context):
-    """/bar_planilha [dias] – planilha dos itens lidos nas fotos de desperdício e contagens (padrão: 7 dias)."""
+    """/bar_planilha [dias] – itens lidos nas fotos de desperdício, contagens e produção (padrão: 7 dias)."""
     if not B._eh_gestor(update):
         await update.effective_message.reply_text("Só o gestor pode usar /bar_planilha.")
         return
@@ -969,7 +972,7 @@ async def cmd_bar_planilha(update: Update, context):
     regs = [r for r in dados().get("itens_lidos", []) if r["em"] >= desde]
     if not regs:
         await update.effective_message.reply_text(
-            f"Ainda não tenho itens lidos de fotos nos últimos {dias} dias (desperdício e contagens).")
+            f"Ainda não tenho itens lidos de fotos nos últimos {dias} dias (desperdício, contagens e produção).")
         return
     import io
     n = sum(len(r["itens"]) for r in regs)

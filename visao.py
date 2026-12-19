@@ -218,8 +218,10 @@ P_ITENS = (
     "Foto postada no bar de um restaurante, rotina: {rotina}. Legenda: \"{texto}\".\n"
     "Leia os itens e as quantidades que aparecem (etiquetas, garrafas contadas, visor da balança, papel ou "
     "planilha escrita à mão). Use a legenda para saber o produto quando a foto só mostra a balança. Não "
-    "invente: se não der para ler um número, não inclua o item. JSON: {{\"itens\": [{{\"item\": \"...\", "
-    "\"quantidade\": número, \"unidade\": \"kg|g|L|ml|un|garrafa|dose|...\"}}], \"observacao\": \"até 15 palavras\"}}. "
+    "invente: se não der para ler um número, não inclua o item. Em etiquetas de produção, leia também a "
+    "validade. JSON: {{\"itens\": [{{\"item\": \"...\", \"quantidade\": número, "
+    "\"unidade\": \"kg|g|L|ml|un|garrafa|dose|...\", \"validade\": \"dd/mm\"|null}}], "
+    "\"observacao\": \"até 15 palavras\"}}. "
     "No máximo 40 itens.")
 
 
@@ -235,5 +237,6 @@ async def ler_itens(foto: bytes, rotina: str, texto: str = "") -> list[dict] | N
             continue
         nome = str(x.get("item") or "").strip()[:80]
         if nome:
-            out.append({"item": nome, "quantidade": q, "unidade": str(x.get("unidade") or "")[:12]})
+            out.append({"item": nome, "quantidade": q, "unidade": str(x.get("unidade") or "")[:12],
+                        "validade": str(x.get("validade") or "")[:10] or None})
     return out or None

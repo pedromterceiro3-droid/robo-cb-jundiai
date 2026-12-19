@@ -60,7 +60,7 @@ SECOES = {
     "bar": ("🍹 Bar", [
         ("bar", "🍹 Situação do bar", None, False),
         ("farol", "🚦 Publicar farol", None, False),
-        ("bar_planilha", "📑 Planilha desperdício/contagens", "Quantos dias? (ex.: 30) – ou sem complemento = 7 dias", True),
+        ("bar_planilha", "📑 Planilha desperdício/contagens/produção", "Quantos dias? (ex.: 30) – ou sem complemento = 7 dias", True),
     ]),
     "fin": ("💼 Financeiro / Planilhas", [
         ("plano_manutencao", "📑 Plano de manutenção", None, False),
