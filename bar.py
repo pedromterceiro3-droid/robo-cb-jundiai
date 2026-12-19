@@ -854,14 +854,14 @@ async def _sugerir_pela_foto(bot, msg, pergunta, cands, botoes, texto):
             await bot.edit_message_text(B.limpar_texto(txt), chat_id=pergunta.chat.id, message_id=pergunta.message_id,
                                         parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(topo + botoes))
         avisos = []
+        duvida_data = None
         hoje_ = B.hoje()
-        if r.get("data"):
-            try:
-                dd = datetime.strptime(r["data"], "%d/%m/%Y").date()
-                if abs((dd - hoje_).days) > 1:
-                    avisos.append(f"📅 A data no documento é <b>{dd:%d/%m/%Y}</b> (hoje é {hoje_:%d/%m/%Y}).")
-            except ValueError:
-                pass
+        dif = B.VISAO.dias_de_diferenca(r.get("data"), hoje_)
+        if dif:  # 19/12: ignora o ano (leitura de papel erra) e respeita a frequência da rotina
+            tol = {"diaria": 1, "semanal": 7, "quinzenal": 16, "mensal": 31}.get(
+                rot(r["rotina"]).get("tipo") if r.get("rotina") else "", 1)
+            if dif[1] > tol:  # 19/12: na dúvida, pergunta em vez de afirmar
+                duvida_data = dif[0]
         if r.get("nao_conformes"):
             avisos.append("⚠️ Itens <b>não conformes</b> no checklist:\n" +
                           "\n".join(f"• {B.esc(x)}" for x in r["nao_conformes"]))
@@ -869,8 +869,32 @@ async def _sugerir_pela_foto(bot, msg, pergunta, cands, botoes, texto):
             await B.enviar(bot, msg.chat.id, "🤖 " + "\n".join(avisos),
                            message_thread_id=msg.message_thread_id if msg.is_topic_message else None,
                            reply_to_message_id=msg.message_id)
+        if duvida_data and cfg().get("avisar_nao_conformes", True):
+            await B.enviar(bot, msg.chat.id,
+                           f"🤖 📅 Li no documento a data <b>{duvida_data:%d/%m}</b>, mas hoje é {hoje_:%d/%m}. Está certo?",
+                           message_thread_id=msg.message_thread_id if msg.is_topic_message else None,
+                           reply_to_message_id=msg.message_id,
+                           reply_markup=InlineKeyboardMarkup([[
+                               InlineKeyboardButton(f"📅 Sim, é de {duvida_data:%d/%m}", callback_data="bd|s"),
+                               InlineKeyboardButton("✅ Não, é de hoje", callback_data="bd|n")]]))
     except Exception:
         B.log.info("Bar: leitura da foto falhou", exc_info=True)
+
+
+async def botao_duvida_data(update: Update, context):
+    """19/12: resposta à dúvida da data lida no documento."""
+    q = update.callback_query
+    await q.answer()
+    try:
+        if q.data.endswith("|n"):
+            await q.edit_message_text("✅ Obrigado! Data de hoje confirmada (li errado no papel).")
+        else:
+            await q.edit_message_text(B.limpar_texto(
+                (q.message.text or "").split(" Está certo?")[0].replace("🤖 📅 Li no documento a data", "📅 Documento com data")
+                + f" – confirmado por {B.esc(q.from_user.first_name or '')}. Lembre de postar o registro do dia."),
+                parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
 
 
 async def _ler_itens_foto(bot, msg, chave, cands, texto):
@@ -1281,6 +1305,7 @@ def registrar_handlers(app):
     app.add_handler(CommandHandler("bar_planilha", cmd_bar_planilha))
     app.add_handler(CommandHandler("farol", cmd_farol))
     app.add_handler(CallbackQueryHandler(botao_classificar, pattern=r"^bc\|"))
+    app.add_handler(CallbackQueryHandler(botao_duvida_data, pattern=r"^bd\|"))
     app.add_handler(CallbackQueryHandler(botao_quinzena, pattern=r"^bq\|"))
     app.add_handler(CommandHandler("quinzena", cmd_quinzena))
     app.add_handler(CallbackQueryHandler(botao_feito_bar, pattern=r"^bf\|"))

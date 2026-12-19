@@ -337,3 +337,29 @@ async def identificar_resolucao(foto_nova: bytes, candidatos: list[dict]) -> dic
         num = None
     return {"num": num, "certeza": j.get("certeza"), "corrigido": bool(j.get("corrigido")),
             "motivo": (j.get("motivo") or "")[:120]}
+
+
+
+def dias_de_diferenca(texto_data: str | None, hoje) -> tuple | None:
+    """19/12: (data_lida, dias) comparando com hoje. A leitura do ANO em papel escrito à mão costuma errar
+    (26 lido como 24), então o ano é ignorado: vale o mesmo dia/mês no ano atual (ou vizinho, na virada)."""
+    from datetime import date, datetime as _dt
+    if not texto_data:
+        return None
+    try:
+        dd = _dt.strptime(texto_data.strip(), "%d/%m/%Y").date()
+    except ValueError:
+        try:
+            dd = _dt.strptime(texto_data.strip(), "%d/%m/%y").date()
+        except ValueError:
+            return None
+    cands = []
+    for a in (hoje.year - 1, hoje.year, hoje.year + 1):
+        try:
+            cands.append(date(a, dd.month, dd.day))
+        except ValueError:
+            pass
+    if not cands:
+        return None
+    melhor = min(cands, key=lambda x: abs((x - hoje).days))
+    return melhor, abs((melhor - hoje).days)

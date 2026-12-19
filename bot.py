@@ -3315,13 +3315,9 @@ async def _lk_ler_print(bot, msg, ja: list):
             L.append("🤖 No print: " + ", ".join(f"<b>{esc(c['nome'])}</b>" for c in novas) + " baixado ✅")
         if pendentes and not baixadas:
             L.append("⚠️ No print ainda aparece <b>pendente</b>: " + ", ".join(esc(x) for x in pendentes[:6]))
-        if r.get("data"):
-            try:
-                dd = datetime.strptime(r["data"], "%d/%m/%Y").date()
-                if abs((dd - hoje()).days) > 1:
-                    L.append(f"📅 O print é de <b>{dd:%d/%m/%Y}</b>, não de hoje.")
-            except ValueError:
-                pass
+        dif = VISAO.dias_de_diferenca(r.get("data"), hoje())
+        if dif and dif[1] > 1:
+            L.append(f"📅 O print é de <b>{dif[0]:%d/%m}</b>, não de hoje.")
         if L:
             await enviar(bot, msg.chat.id, "\n".join(L),
                          message_thread_id=msg.message_thread_id if msg.is_topic_message else None,
