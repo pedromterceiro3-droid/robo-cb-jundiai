@@ -39,6 +39,7 @@ import batidao_bot as BATIDAO
 import menu_bot as MENU
 import todo as TODO
 import acsmart as ACS
+import visao as VISAO
 from tagme import Tagme
 
 PASTA = Path(__file__).parent
@@ -3415,7 +3416,14 @@ def _ag_texto(p: dict, quem: str = "") -> str:
                 L.append(f"• {esc(m)}: <b>{esc(v['texto'])}</b>" + (f" · consumo {_fmt_br(v['consumo'])}" if v.get("consumo") is not None else "")
                          + (" · foto ✅" if (p.get("fotos_med") or {}).get(m) else (" · falta foto ❗" if p.get("foto_obrig") else " ✅")))
             else:
-                L.append(f"• {esc(m)}: <i>falta digitar</i>" + (" · foto ✅" if (p.get("fotos_med") or {}).get(m) else "") + " ❗")
+                sug = (p.get("sugestoes") or {}).get(m)
+                if sug:  # 19/12: número lido na foto pelo robô (precisa confirmar)
+                    L.append(f"• {esc(m)}: 🤖 li na foto <b>{_fmt_br(sug['valor'])}</b>"
+                             + (f" · consumo {_fmt_br(sug['consumo'])}" if sug.get("consumo") is not None else "")
+                             + ("" if sug.get("confere") else " ⚠️ <i>confira, parece estranho</i>")
+                             + " · toque em ✅ Usar ou digite o número certo")
+                else:
+                    L.append(f"• {esc(m)}: <i>falta digitar</i>" + (" · foto ✅" if (p.get("fotos_med") or {}).get(m) else "") + " ❗")
     L += ["", f"Observação: <b>{esc(p['obs'])}</b>" if p.get("obs") else "Observação: <i>nenhuma</i>"]
     L += [f"Hora da baixa: <b>agora</b> · Executor: <b>{esc(quem or p.get('quem') or 'quem tocar em Baixar')}</b>",
           f"Fotos: <b>{_ag_n_fotos(p)}</b>" + (" 📷" if _ag_n_fotos(p) else "")
@@ -3439,6 +3447,11 @@ def _ag_kb(mid, p: dict | None = None) -> InlineKeyboardMarkup:
         p = (ler(ARQ_AG, {}).get("pend") or {}).get(str(mid)) or {}
     linhas = []
     if p.get("medidores"):
+        prox = _ag_proximo_medidor(p)
+        sug = (p.get("sugestoes") or {}).get(prox) if prox else None
+        if sug:
+            linhas.append([InlineKeyboardButton(f"✅ Usar {_fmt_br(sug['valor'])} ({prox})"[:60],
+                                                callback_data=f"ag|v|{mid}")])
         linhas.append([InlineKeyboardButton("🔢 Digitar leitura", callback_data=f"ag|l|{mid}")])
     linhas.append([InlineKeyboardButton("📷 Enviar foto", callback_data=f"ag|f|{mid}"),
                    InlineKeyboardButton("✍️ Observação", callback_data=f"ag|o|{mid}")])
@@ -3495,6 +3508,27 @@ async def ag_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
     pend = (d.get("pend") or {}).get(mid)
     if not pend:
         await q.answer("Essa baixa já foi feita ou cancelada.")
+        return
+    if p[1] == "v":  # 19/12: usar a leitura que o robô leu na foto
+        med = _ag_proximo_medidor(pend)
+        sug = (pend.get("sugestoes") or {}).get(med) if med else None
+        if not sug:
+            await q.answer("Não tenho leitura da foto para este medidor.", show_alert=True)
+            return
+        if sug.get("consumo") is not None and sug["consumo"] < 0:
+            await q.answer("O número lido é MENOR que a última leitura: confira e digite o número certo.",
+                           show_alert=True)
+            return
+        txt = _fmt_br(sug["valor"])
+        pend.setdefault("leituras", {})[med] = {"texto": txt, "valor": sug["valor"], "consumo": sug.get("consumo"),
+                                                "lida_na_foto": True}
+        gravar(ARQ_AG, d)
+        await q.answer(f"{med}: {txt}")
+        try:
+            await q.edit_message_text(limpar_texto(_ag_texto(pend)), parse_mode=ParseMode.HTML,
+                                      reply_markup=_ag_kb(mid, pend))
+        except Exception:
+            pass
         return
     if p[1] in _AG_PEDIDOS:
         await q.answer()
@@ -3680,6 +3714,28 @@ def _ag_executor(telegram_id: int, unidade_id: int) -> int:
     return padrao
 
 
+async def _ag_ler_medidor(bot, chat, mid, med, fid):
+    """19/12: lê o número do medidor na foto (Gemini) e deixa como sugestão no cartão da baixa."""
+    try:
+        f = await bot.get_file(fid)
+        foto = bytes(await f.download_as_bytearray())
+        ult = ag_ultima_leitura(med)
+        ant = _num_br(ult["valor"]) if ult and isinstance(ult.get("valor"), str) else (ult or {}).get("valor")
+        r = await VISAO.ler_medidor(foto, med, ant)
+        if not r:
+            return
+        d = ler(ARQ_AG, {})
+        pend = (d.get("pend") or {}).get(str(mid))
+        if not pend or med in (pend.get("leituras") or {}):
+            return
+        pend.setdefault("sugestoes", {})[med] = r
+        gravar(ARQ_AG, d)
+        await bot.edit_message_text(limpar_texto(_ag_texto(pend)), chat_id=chat, message_id=int(mid),
+                                    parse_mode=ParseMode.HTML, reply_markup=_ag_kb(mid, pend))
+    except Exception:
+        log.info("Baixa: leitura do medidor pela foto falhou", exc_info=True)
+
+
 async def ag_resposta(update: Update, context) -> bool:
     """Foto ou leitura respondendo a uma mensagem de 'Baixar no Leankeep'."""
     msg = update.effective_message
@@ -3707,7 +3763,10 @@ async def ag_resposta(update: Update, context) -> bool:
         fm = pend.setdefault("fotos_med", {})
         sem = [m for m in meds if not fm.get(m)]
         if meds:
-            fm.setdefault(sem[0] if sem else meds[-1], []).append(fid)
+            med_foto = sem[0] if sem else meds[-1]
+            fm.setdefault(med_foto, []).append(fid)
+            if VISAO.disponivel() and med_foto not in (pend.get("leituras") or {}):
+                asyncio.create_task(_ag_ler_medidor(context.bot, msg.chat.id, alvo, med_foto, fid))
         else:
             pend.setdefault("fotos", []).append(fid)
         await reagir(context.bot, msg, "👍")
@@ -4514,6 +4573,67 @@ async def _fech_avaliar(dia: date, quem: str, responder, context) -> None:
             pass
 
 
+async def _fech_perguntar(msg, pergs=None):
+    """Pergunta a data do relógio com os 4 botões (quando o robô não conseguiu ler a foto)."""
+    pergs = ler(ARQ_FECH_PERG, {}) if pergs is None else pergs
+    nome = msg.from_user.first_name if msg.from_user else ""
+    agora = datetime.now(FUSO)
+    pid = f"{msg.message_id}"
+    r = await msg.reply_text(
+        limpar_texto(f"📅 <b>Confira o relógio</b>, {esc(nome)}!\n"
+                     "Qual <b>data</b> aparece no relógio da foto? <b>Toque na data igual à do relógio</b>.\n"
+                     "Se não estiver aqui, toque em ✏️ Outra data. Relógio com data errada tira pontos na auditoria."),
+        parse_mode=ParseMode.HTML, reply_markup=_fech_kb(pid, agora))
+    pergs[pid] = {"uid": msg.from_user.id if msg.from_user else None, "foto": msg.message_id,
+                  "botoes": r.message_id, "nome": nome, "em": agora.isoformat()}
+    pergs = dict(list(pergs.items())[-60:])
+    gravar(ARQ_FECH_PERG, pergs)
+
+
+async def _fech_visao(context, msgs: list):
+    """19/12: lê a data dos relógios nas fotos (Gemini). Se não der para ler, cai nos botões."""
+    try:
+        await asyncio.sleep(3)  # espera as outras fotos do álbum chegarem
+        msg = msgs[0]
+        quem = msg.from_user.first_name if msg.from_user else ""
+        lidas, nao = [], 0
+        for m in list(msgs)[:6]:
+            try:
+                f = await context.bot.get_file(m.photo[-1].file_id)
+                r = await VISAO.ler_relogio(bytes(await f.download_as_bytearray()))
+            except Exception:
+                r = None
+            if r:
+                try:
+                    lidas.append((date(r["ano"], r["mes"], r["dia"]), r.get("hora")))
+                except ValueError:
+                    nao += 1
+            else:
+                nao += 1
+        if not lidas:
+            await _fech_perguntar(msg)
+            return
+        pid = f"{msg.message_id}"
+        pergs = ler(ARQ_FECH_PERG, {})
+        pergs[pid] = {"uid": msg.from_user.id if msg.from_user else None, "foto": msg.message_id,
+                      "nome": quem, "em": datetime.now(FUSO).isoformat(), "lido": True}
+        gravar(ARQ_FECH_PERG, dict(list(pergs.items())[-60:]))
+        txt = "🤖 <b>Li no relógio</b>: " + " · ".join(f"<b>{d:%d/%m/%Y}</b>" + (f" {esc(str(h))}" if h else "")
+                                                     for d, h in lidas)
+        if nao:
+            txt += f"\n<i>({nao} foto(s) sem relógio legível)</i>"
+        await msg.reply_text(limpar_texto(txt), parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("✋ Li errado? Conferir na mão", callback_data=f"fr|{pid}|manual")]]))
+        for dia in dict.fromkeys(d for d, _ in lidas):
+            await _fech_avaliar(dia, quem, lambda t: msg.reply_text(t, parse_mode=ParseMode.HTML), context)
+    except Exception:
+        log.warning("Fechamento: leitura do relógio pela foto falhou", exc_info=True)
+        try:
+            await _fech_perguntar(msgs[0])
+        except Exception:
+            pass
+
+
 async def fech_mensagem(update, context) -> bool:
     """Foto no fechamento: pergunta a data do relógio (botões ou resposta). True = tratou."""
     msg = update.effective_message
@@ -4521,6 +4641,14 @@ async def fech_mensagem(update, context) -> bool:
     if msg.photo and rel_cfg().get("conferir_data", True):
         g = msg.media_group_id
         if g and g in _FECH_ALBUNS:
+            if isinstance(_FECH_ALBUNS[g], list):
+                _FECH_ALBUNS[g].append(msg)  # 19/12: as outras fotos do álbum também são lidas
+            return False
+        if VISAO.disponivel() and rel_cfg().get("ler_foto", True):  # 19/12: o robô lê a data no relógio
+            lst = [msg]
+            if g:
+                _FECH_ALBUNS[g] = lst
+            asyncio.create_task(_fech_visao(context, lst))
             return False
         if g:
             _FECH_ALBUNS[g] = True
@@ -4574,6 +4702,14 @@ async def fech_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await q.answer()
     quem = q.from_user.first_name or ""
+    if escolha == "manual":  # 19/12: o robô leu a foto errado → mostra os botões de data
+        try:
+            await q.edit_message_text(limpar_texto(
+                f"📅 {esc(quem)}, qual <b>data</b> aparece no relógio? <b>Toque na data igual à do relógio</b>."),
+                parse_mode=ParseMode.HTML, reply_markup=_fech_kb(pid, datetime.now(FUSO)))
+        except Exception:
+            pass
+        return
     if escolha == "outra":
         r = await q.message.reply_text(
             limpar_texto(f"✏️ {esc(quem)}, <b>responda esta mensagem</b> com a data do relógio "

@@ -1,0 +1,193 @@
+"""Leitura de fotos com o Gemini (Google) – 19/12.
+
+A chave fica só no segredo GEMINI_API_KEY do GitHub (nunca no config.toml: o repositório é público).
+Sem chave, ou se o Gemini falhar, tudo devolve None e o robô segue como antes (botões / digitar).
+"""
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import os
+import re
+import time
+
+import httpx
+
+log = logging.getLogger("visao")
+
+API = "https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
+# o primeiro que existir na conta é usado (nomes de modelo mudam com o tempo)
+MODELOS = [m.strip() for m in (os.getenv("GEMINI_MODELO") or "").split(",") if m.strip()] + [
+    "gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash"]
+_MODELO_OK: list[str] = []
+_PAUSA_ATE = [0.0]
+
+
+def disponivel() -> bool:
+    return bool((os.getenv("GEMINI_API_KEY") or "").strip())
+
+
+def _json_da_resposta(txt: str):
+    txt = (txt or "").strip()
+    m = re.search(r"\{.*\}", txt, re.S)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(0))
+    except Exception:
+        return None
+
+
+async def perguntar(foto: bytes, pergunta: str, mime: str = "image/jpeg", timeout: float = 40) -> dict | None:
+    """Manda a foto + pergunta e devolve o JSON da resposta (ou None)."""
+    chave = (os.getenv("GEMINI_API_KEY") or "").strip()
+    if not chave or not foto or time.time() < _PAUSA_ATE[0]:
+        return None
+    corpo = {"contents": [{"parts": [
+        {"inline_data": {"mime_type": mime, "data": base64.b64encode(foto).decode()}},
+        {"text": pergunta + "\nResponda SOMENTE com um objeto JSON, sem texto fora dele."}]}],
+        "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}}
+    modelos = _MODELO_OK + [m for m in MODELOS if m not in _MODELO_OK]
+    async with httpx.AsyncClient(timeout=timeout) as cli:
+        for mod in modelos:
+            try:
+                r = await cli.post(API.format(m=mod), json=corpo, headers={"x-goog-api-key": chave})
+            except Exception as e:
+                log.info("Gemini: sem conexão (%s)", str(e)[:80])
+                return None
+            if r.status_code == 404:
+                continue  # modelo não existe mais: tenta o próximo
+            if r.status_code == 429:
+                log.info("Gemini: limite gratuito atingido; pausa de 10 min")
+                _PAUSA_ATE[0] = time.time() + 600
+                return None
+            if r.status_code in (400, 401, 403):
+                log.warning("Gemini recusou (%s): %s", r.status_code, r.text[:160])
+                if r.status_code in (401, 403):
+                    _PAUSA_ATE[0] = time.time() + 3600
+                return None
+            if r.status_code != 200:
+                log.info("Gemini: erro %s", r.status_code)
+                return None
+            if mod not in _MODELO_OK:
+                _MODELO_OK[:] = [mod]
+            try:
+                partes = r.json()["candidates"][0]["content"]["parts"]
+                return _json_da_resposta(" ".join(p.get("text", "") for p in partes))
+            except Exception:
+                return None
+    return None
+
+
+# ------------------------------------------------------------------ relógio do fechamento
+P_RELOGIO = (
+    "A foto deveria mostrar o relógio/timer de um registro de gás ou da exaustão de uma cozinha de restaurante "
+    "(display digital com data e hora). Leia a DATA e a HORA exatamente como aparecem no display, sem corrigir "
+    "nem adivinhar. JSON: {\"tem_relogio\": true/false, \"legivel\": true/false, \"dia\": int|null, "
+    "\"mes\": int|null, \"ano\": int|null (4 dígitos; se o display mostrar 2 dígitos, some 2000), "
+    "\"hora\": \"HH:MM\"|null, \"certeza\": \"alta\"|\"media\"|\"baixa\"}. "
+    "Se não houver data visível no display, use legivel=false.")
+
+
+async def ler_relogio(foto: bytes) -> dict | None:
+    """{'dia','mes','ano','hora','certeza'} só quando a data foi lida com segurança."""
+    j = await perguntar(foto, P_RELOGIO)
+    if not j or not j.get("tem_relogio") or not j.get("legivel"):
+        return None
+    try:
+        d, m, a = int(j["dia"]), int(j["mes"]), int(j["ano"])
+    except Exception:
+        return None
+    if a < 100:
+        a += 2000
+    if not (1 <= d <= 31 and 1 <= m <= 12 and 2000 <= a <= 2100):
+        return None
+    if (j.get("certeza") or "").lower() == "baixa":
+        return None
+    return {"dia": d, "mes": m, "ano": a, "hora": j.get("hora"), "certeza": j.get("certeza")}
+
+
+# ------------------------------------------------------------------ medidores (água / gás / energia)
+P_MEDIDOR = (
+    "A foto deveria mostrar um medidor (hidrômetro de água, medidor de gás ou de energia) chamado \"{nome}\". "
+    "Leia o número do mostrador (contador), sem adivinhar dígitos. Separe os dígitos INTEIROS (normalmente "
+    "pretos/brancos, ou antes da vírgula) dos dígitos DECIMAIS (normalmente vermelhos, ou depois da vírgula). "
+    "Se um rolete estiver entre dois números, use o MENOR. JSON: {{\"tem_medidor\": true/false, "
+    "\"legivel\": true/false, \"inteiros\": \"só dígitos\"|null, \"decimais\": \"só dígitos\"|null, "
+    "\"certeza\": \"alta\"|\"media\"|\"baixa\"}}.")
+
+
+def _candidatos(inteiros: str, decimais: str) -> list[float]:
+    inteiros = re.sub(r"\D", "", inteiros or "")
+    decimais = re.sub(r"\D", "", decimais or "")
+    out = []
+    if inteiros:
+        out.append(float(f"{int(inteiros)}.{(decimais or '0')[:2]}"))
+        out.append(float(int(inteiros)))
+        tudo = inteiros + decimais
+        for k in (1, 2, 3):  # vírgula em outra posição (decimais não separados na foto)
+            if len(tudo) > k:
+                out.append(int(tudo[:-k]) + int(tudo[-k:][:2].ljust(2, "0")) / 100)
+    return list(dict.fromkeys(out))
+
+
+async def ler_medidor(foto: bytes, nome: str, anterior: float | None = None) -> dict | None:
+    """{'valor': float, 'consumo': float|None, 'certeza', 'confere': bool}.
+    Com a leitura anterior, escolhe a interpretação que dá consumo positivo e mais plausível."""
+    j = await perguntar(foto, P_MEDIDOR.format(nome=nome))
+    if not j or not j.get("tem_medidor") or not j.get("legivel"):
+        return None
+    cands = _candidatos(j.get("inteiros"), j.get("decimais"))
+    if not cands:
+        return None
+    if anterior is None:
+        v = cands[0]
+        return {"valor": v, "consumo": None, "certeza": j.get("certeza"), "confere": False}
+    cert = (j.get("certeza") or "").lower()
+    teto = max(anterior * 0.2, 5000)  # consumo acima disso entre duas leituras é suspeito
+    plaus = lambda c: 0 <= c - anterior <= teto
+    v = cands[0] if plaus(cands[0]) else next((c for c in cands[1:] if plaus(c)), None)
+    if v is None:
+        return {"valor": cands[0], "consumo": round(cands[0] - anterior, 2), "certeza": cert, "confere": False}
+    return {"valor": v, "consumo": round(v - anterior, 2), "certeza": cert, "confere": cert != "baixa"}
+
+
+# ------------------------------------------------------------------ ocorrências (descrição sugerida)
+P_OCORRENCIA = (
+    "Foto de uma ocorrência de manutenção num restaurante (algo quebrado, sujo, vazando, faltando etc.). "
+    "Descreva em português, em UMA frase curta e objetiva (até 15 palavras), o problema visível e o local/"
+    "equipamento, como um técnico de manutenção escreveria no chamado. Não invente o que não aparece. "
+    "JSON: {\"problema_visivel\": true/false, \"descricao\": \"...\"}.")
+
+
+async def descrever_ocorrencia(foto: bytes) -> str | None:
+    j = await perguntar(foto, P_OCORRENCIA)
+    if not j or not j.get("problema_visivel"):
+        return None
+    d = (j.get("descricao") or "").strip().rstrip(".")
+    return d[:200] or None
+
+
+# ------------------------------------------------------------------ bar: o que foi postado (checklists etc.)
+P_BAR = (
+    "Foto postada no grupo do BAR de um restaurante, num tópico com estas rotinas possíveis:\n{opcoes}\n"
+    "Legenda/texto da postagem: \"{texto}\".\n"
+    "Diga qual rotina a foto comprova (use o id), ou null se não der para saber. Se for um checklist (print do "
+    "app ou papel), leia também a data que aparece nele e liste os itens marcados como NÃO conformes / não "
+    "feitos (no máximo 8, curtos). JSON: {{\"rotina\": \"id\"|null, \"certeza\": \"alta\"|\"media\"|\"baixa\", "
+    "\"data_no_documento\": \"dd/mm/aaaa\"|null, \"nao_conformes\": [\"...\"], \"resumo\": \"até 12 palavras\"}}.")
+
+
+async def classificar_bar(foto: bytes, opcoes: dict, texto: str = "") -> dict | None:
+    """opcoes = {id: nome}. Devolve {'rotina','certeza','data','nao_conformes','resumo'} ou None."""
+    lst = "\n".join(f"- {k}: {v}" for k, v in opcoes.items())
+    j = await perguntar(foto, P_BAR.format(opcoes=lst, texto=(texto or "")[:200].replace('"', "'")))
+    if not j:
+        return None
+    rid = j.get("rotina")
+    if rid not in opcoes or (j.get("certeza") or "").lower() == "baixa":
+        rid = None
+    nc = [str(x)[:80] for x in (j.get("nao_conformes") or []) if str(x).strip()][:8]
+    return {"rotina": rid, "certeza": j.get("certeza"), "data": j.get("data_no_documento"),
+            "nao_conformes": nc, "resumo": (j.get("resumo") or "")[:120]}

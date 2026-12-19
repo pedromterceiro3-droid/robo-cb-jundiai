@@ -103,14 +103,25 @@ async def proximo(bot, chat=None):
     total = d.get("total", len(fila))
     i = total - len(fila) + 1
     if not (f.get("leg") or "").strip():
+        if "sug" not in f and B.VISAO.disponivel():  # 19/12: o robô sugere a descrição olhando a foto
+            try:
+                arq = await bot.get_file(f["file"])
+                f["sug"] = await B.VISAO.descrever_ocorrencia(bytes(await arq.download_as_bytearray()))
+            except Exception:
+                f["sug"] = None
+            gravar(d)
         r = await bot.send_message(chat, B.limpar_texto(
             f"✏️ <b>Item {i}/{total}</b>: descreva o problema desta foto.\n<b>Responda esta mensagem</b> "
             "(ex.: \"Rejunte soltando atrás da fritadeira\")."), parse_mode=ParseMode.HTML,
             reply_to_message_id=f["mid"], reply_markup=ForceReply(selective=True), **kw)
         f["pergunta"] = r.message_id
         gravar(d)
-        r2 = await bot.send_message(chat, "Ou:", reply_markup=Kb([[Bt("⏭️ Pular esta foto", callback_data="bt|pular")]]),
-                                    **kw)
+        lin = [[Bt("⏭️ Pular esta foto", callback_data="bt|pular")]]
+        txt_ou = "Ou:"
+        if f.get("sug"):
+            lin.insert(0, [Bt(f"✅ Usar a sugestão"[:60], callback_data="bt|usar")])
+            txt_ou = B.limpar_texto(f"🤖 Sugestão pela foto: <b>{B.esc(f['sug'])}</b>\nOu:")
+        r2 = await bot.send_message(chat, txt_ou, reply_markup=Kb(lin), parse_mode=ParseMode.HTML, **kw)
         f["msg_pular"] = r2.message_id
         gravar(d)
         return
@@ -198,6 +209,19 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text(B.limpar_texto(f"🔎 Abrindo <b>{d['total']}</b> item(ns) no batidão, um por vez…"),
                                   parse_mode=ParseMode.HTML)
         await proximo(context.bot, q.message.chat.id)
+    elif op == "usar":  # 19/12: usar a descrição sugerida pelo robô
+        fila = d.get("fila") or []
+        if not fila or not fila[0].get("sug"):
+            return
+        f = fila[0]
+        f["leg"] = f["sug"]
+        gravar(d)
+        try:
+            await q.edit_message_text(B.limpar_texto(f"✏️ Descrição: <b>{B.esc(f['leg'])}</b>"), parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        total = d.get("total", len(fila))
+        await abrir_item(context.bot, d, f, total - len(fila) + 1, total)
     elif op == "pular":
         fila = d.get("fila") or []
         if fila:

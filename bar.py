@@ -817,10 +817,56 @@ async def on_mensagem(update: Update, context) -> bool:
     outras = [r for r in opcoes if r not in cands]             # demais pendências: duas por linha
     botoes += [[bt(r) for r in outras[i:i + 2]] for i in range(0, len(outras), 2)]
     botoes.append([InlineKeyboardButton("❌ Não é entrega", callback_data=f"bc|{msg.message_id}|-")])
-    await B.enviar(context.bot, msg.chat.id, "📌 O que foi postado? Toque na opção certa:",
-                   message_thread_id=msg.message_thread_id if msg.is_topic_message else None,
-                   reply_to_message_id=msg.message_id, reply_markup=InlineKeyboardMarkup(botoes))
+    m = await B.enviar(context.bot, msg.chat.id, "📌 O que foi postado? Toque na opção certa:",
+                       message_thread_id=msg.message_thread_id if msg.is_topic_message else None,
+                       reply_to_message_id=msg.message_id, reply_markup=InlineKeyboardMarkup(botoes))
+    if msg.photo and m is not None and B.VISAO.disponivel() and cfg().get("ler_foto", True):
+        import asyncio
+        asyncio.create_task(_sugerir_pela_foto(context.bot, msg, m, cands, botoes, texto))
     return True
+
+
+async def _sugerir_pela_foto(bot, msg, pergunta, cands, botoes, texto):
+    """19/12: o robô olha a foto e põe no topo a rotina que ela parece comprovar (a pessoa só confirma).
+    Se for checklist com itens NÃO conformes ou data diferente de hoje, avisa logo abaixo."""
+    try:
+        f = await bot.get_file(msg.photo[-1].file_id)
+        r = await B.VISAO.classificar_bar(bytes(await f.download_as_bytearray()),
+                                          {x["id"]: x["nome"] for x in cands}, texto)
+        if not r:
+            return
+        if str(msg.message_id) not in dados()["classificar"]:
+            return  # já responderam
+        if r.get("rotina"):
+            rr = rot(r["rotina"])
+            nome = rr.get("botao") or rr.get("nome_curto") or rr["nome"]
+            topo = ([[InlineKeyboardButton(f"✅ É {nome} · {q[1]}ª quinzena"[:60],
+                                           callback_data=f"bc|{msg.message_id}|{rr['id']}|{q}")
+                      for q in ("Q1", "Q2")]] if rr.get("tipo") == "quinzenal" else
+                    [[InlineKeyboardButton(f"✅ É {nome}"[:60], callback_data=f"bc|{msg.message_id}|{rr['id']}")]])
+            txt = (f"🤖 Pela foto, parece <b>{B.esc(rr['nome'])}</b>"
+                   + (f" ({B.esc(r['resumo'])})" if r.get("resumo") else "")
+                   + ".\nSe for isso, toque em ✅. Se não, escolha a opção certa:")
+            await bot.edit_message_text(B.limpar_texto(txt), chat_id=pergunta.chat.id, message_id=pergunta.message_id,
+                                        parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(topo + botoes))
+        avisos = []
+        hoje_ = B.hoje()
+        if r.get("data"):
+            try:
+                dd = datetime.strptime(r["data"], "%d/%m/%Y").date()
+                if abs((dd - hoje_).days) > 1:
+                    avisos.append(f"📅 A data no documento é <b>{dd:%d/%m/%Y}</b> (hoje é {hoje_:%d/%m/%Y}).")
+            except ValueError:
+                pass
+        if r.get("nao_conformes"):
+            avisos.append("⚠️ Itens <b>não conformes</b> no checklist:\n" +
+                          "\n".join(f"• {B.esc(x)}" for x in r["nao_conformes"]))
+        if avisos and cfg().get("avisar_nao_conformes", True):
+            await B.enviar(bot, msg.chat.id, "🤖 " + "\n".join(avisos),
+                           message_thread_id=msg.message_thread_id if msg.is_topic_message else None,
+                           reply_to_message_id=msg.message_id)
+    except Exception:
+        B.log.info("Bar: leitura da foto falhou", exc_info=True)
 
 
 async def lembrar_classificacao(bot, d, agora):
