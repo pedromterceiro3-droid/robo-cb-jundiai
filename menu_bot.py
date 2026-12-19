@@ -78,6 +78,7 @@ NO_GRUPO = [
     ("/configurar_topico", "tópico das cobranças do Leankeep"),
     ("/configurar_keepbot", "tópico do Keepbot"),
     ("/configurar_ocorrencias", "tópico das ocorrências"),
+    ("/configurar_conclusoes", "tópico das fotos de ocorrências resolvidas"),
     ("/configurar_fechamento", "tópico do fechamento (fotos do relógio)"),
     ("/configurar_fila", "tópico da fila de espera"),
     ("/configurar_reservas", "tópico das reservas"),

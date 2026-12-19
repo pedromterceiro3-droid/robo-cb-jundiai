@@ -1076,6 +1076,146 @@ def no_topico_saida(msg) -> bool:
     return msg.chat.id == int(c) and int(t or 0) == int(atual or 0)
 
 
+# ---------------- 19/12: tópico "Registro ocorrências resolvidas": o robô lê a foto da conclusão ----------------
+ARQ_CONC = DADOS / "conclusoes_fotos.json"
+
+
+def no_topico_conclusoes(msg) -> bool:
+    c = CFG.get("conc_chat_id")
+    if not c or str(msg.chat.id) != str(c):
+        return False
+    t = CFG.get("conc_topico_id") or 0
+    return int(t or 0) == int((msg.message_thread_id if msg.is_topic_message else 0) or 0)
+
+
+def _conc_abertas() -> list[dict]:
+    return sorted([o for o in oc_dados()["itens"].values() if not o.get("resolvida") and not o.get("excluida")],
+                  key=lambda o: -o["num"])
+
+
+def _conc_rot(o) -> str:
+    lk = (o.get("leankeep") or {}).get("numero")
+    return f"#{o['num']} {(o.get('texto') or 'só foto')[:38]}" + (f" ({lk})" if lk else "")
+
+
+async def conc_foto(bot, msg):
+    """Foto no tópico de conclusões: compara com as ocorrências em aberto e sugere qual foi resolvida."""
+    try:
+        abertas = _conc_abertas()
+        if not abertas:
+            return
+        f = await bot.get_file(msg.photo[-1].file_id)
+        nova = bytes(await f.download_as_bytearray())
+        cands = []
+        for o in abertas[:12]:
+            foto = None
+            if o.get("foto_file") and sum(1 for x in cands if x.get("foto")) < 8:
+                try:
+                    fo = await bot.get_file(o["foto_file"])
+                    foto = bytes(await fo.download_as_bytearray())
+                except Exception:
+                    foto = None
+            cands.append({"num": str(o["num"]), "texto": (o.get("texto") or "")[:150], "foto": foto})
+        sug = await VISAO.identificar_resolucao(nova, cands)
+        d = ler(ARQ_CONC, {})
+        d[str(msg.message_id)] = {"chat": msg.chat.id, "file": msg.photo[-1].file_id, "uid": msg.from_user.id if msg.from_user else 0,
+                                  "quem": msg.from_user.full_name if msg.from_user else "?", "sug": sug,
+                                  "legenda": (msg.caption or "")[:200], "em": datetime.now(FUSO).isoformat(timespec="minutes")}
+        d = dict(list(d.items())[-60:])
+        gravar(ARQ_CONC, d)
+        await _conc_tela(bot, msg.chat.id, msg.message_thread_id if msg.is_topic_message else None, str(msg.message_id))
+    except Exception:
+        log.info("Conclusões: leitura da foto falhou", exc_info=True)
+
+
+async def _conc_tela(bot, chat, thread, mid, editar=None, lista=False):
+    p = ler(ARQ_CONC, {}).get(mid)
+    if not p:
+        return
+    abertas = _conc_abertas()
+    sug = p.get("sug") or {}
+    o = None if lista else next((x for x in abertas if str(x["num"]) == str(sug.get("num"))), None)
+    if o:
+        txt = (f"🤖 Esta foto parece a conclusão da <b>{esc(_conc_rot(o))}</b>."
+               + (f"\n<i>{esc(sug['motivo'])}</i>" if sug.get("motivo") else "")
+               + ("" if sug.get("corrigido") else "\n⚠️ Na foto, o problema <b>não parece resolvido</b>: confira."))
+        linhas = [[InlineKeyboardButton(f"✅ Sim, concluir a #{o['num']}", callback_data=f"cc|s|{mid}|{o['num']}")],
+                  [InlineKeyboardButton("🔎 É outra", callback_data=f"cc|o|{mid}"),
+                   InlineKeyboardButton("❌ Não é conclusão", callback_data=f"cc|n|{mid}")]]
+    else:
+        txt = "🔎 <b>Esta foto é a conclusão de qual ocorrência?</b>"
+        linhas = [[InlineKeyboardButton(_conc_rot(x)[:60], callback_data=f"cc|s|{mid}|{x['num']}")] for x in abertas[:12]]
+        linhas.append([InlineKeyboardButton("❌ Não é conclusão", callback_data=f"cc|n|{mid}")])
+        if lista and sug.get("num"):
+            linhas.append([InlineKeyboardButton("⬅️ Voltar à sugestão", callback_data=f"cc|v|{mid}")])
+    if editar:
+        await editar.edit_message_text(limpar_texto(txt), parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(linhas))
+    else:
+        await enviar(bot, chat, txt, message_thread_id=thread, reply_to_message_id=int(mid),
+                     reply_markup=InlineKeyboardMarkup(linhas))
+
+
+async def conc_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    p = q.data.split("|")
+    op, mid = p[1], p[2]
+    d = ler(ARQ_CONC, {})
+    pend = d.get(mid)
+    if not pend:
+        await q.answer("Essa foto já foi tratada.")
+        try:
+            await q.message.delete()
+        except Exception:
+            pass
+        return
+    if op in ("o", "v"):
+        await q.answer()
+        await _conc_tela(context.bot, None, None, mid, editar=q, lista=(op == "o"))
+        return
+    d.pop(mid, None)
+    gravar(ARQ_CONC, d)
+    if op == "n":
+        await q.answer("Ok.")
+        try:
+            await q.message.delete()
+        except Exception:
+            pass
+        return
+    num = p[3]
+    dados = oc_dados()
+    o = oc_resolver(dados, num, q.from_user.full_name)
+    if not o:
+        await q.answer("Essa ocorrência já estava concluída.", show_alert=True)
+        return
+    dados = oc_dados()
+    dados["itens"][num]["solucao"] = {"chat_id": pend["chat"], "msg_id": int(mid), "foto": True,
+                                      "por": pend.get("quem"), "foto_file": pend["file"]}
+    gravar(ARQ_OCORR, dados)
+    await q.answer(f"Ocorrência #{num} concluída!")
+    try:
+        await q.edit_message_text(limpar_texto(f"✅ <b>Ocorrência #{num} concluída</b> – {esc(q.from_user.full_name)}"),
+                                  parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
+    from types import SimpleNamespace as _N
+    await reagir(context.bot, _N(chat=_N(id=pend["chat"]), message_id=int(mid)), "👍")
+    await oc_concluida(context.bot, num)  # backup no privado + oferece Solucionada no Leankeep
+
+
+async def cmd_configurar_conclusoes(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    if update.effective_chat.type == "private":
+        await msg.reply_text("Envie este comando DENTRO do tópico onde a equipe posta as fotos das ocorrências resolvidas.")
+        return
+    if CFG.get("gestor_chat_id") and update.effective_user.id != int(CFG["gestor_chat_id"]):
+        await msg.reply_text("Só o gestor pode configurar este tópico.")
+        return
+    topico = msg.message_thread_id if msg.is_topic_message else 0
+    salvar_ajuste(conc_chat_id=update.effective_chat.id, conc_topico_id=topico)
+    await msg.reply_text("✅ Pronto! Nas fotos postadas aqui eu vejo qual ocorrência foi resolvida e "
+                         "pergunto para confirmar. Confirmando, ela é concluída e eu ofereço a baixa no Leankeep.")
+
+
 def no_topico_ocorrencias(msg) -> bool:
     gid = CFG.get("oc_grupo_chat_id")
     if not gid or msg.chat.id != int(gid):
@@ -3460,6 +3600,13 @@ async def mensagem_grupo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             log.exception("Erro na conferência do relógio do fechamento")
     if msg.reply_to_message and (msg.photo or msg.text) and await ag_resposta(update, context):
         return  # foto ou leitura respondendo a um "Baixar no Leankeep"
+    if msg.photo and no_topico_conclusoes(msg):  # 19/12: foto da conclusão → qual ocorrência foi resolvida
+        g = msg.media_group_id
+        if not (g and g in ALBUNS_LK) and VISAO.disponivel():
+            if g:
+                ALBUNS_LK[g] = True
+            asyncio.create_task(conc_foto(context.bot, msg))
+        return
     if no_topico_ocorrencias(msg) or no_topico_saida(msg):
         await oc_mensagem(update, context)
     elif no_topico_leankeep(msg):
@@ -6841,6 +6988,8 @@ def montar_app(token: str) -> Application:
     app.add_handler(CommandHandler("configurar_ocorrencias", cmd_configurar_ocorrencias))
     app.add_handler(CommandHandler("pendencias", cmd_pendencias))
     app.add_handler(CommandHandler("configurar_keepbot", cmd_configurar_keepbot))
+    app.add_handler(CommandHandler("configurar_conclusoes", cmd_configurar_conclusoes))
+    app.add_handler(CallbackQueryHandler(conc_botao, pattern=r"^cc\|"))
     app.add_handler(CommandHandler("resolver", cmd_resolver))
     app.add_handler(CommandHandler("excluir", cmd_excluir))
     app.add_handler(CommandHandler("semana", cmd_semana))
