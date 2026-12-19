@@ -41,13 +41,25 @@ def _json_da_resposta(txt: str):
 
 async def perguntar(foto: bytes, pergunta: str, mime: str = "image/jpeg", timeout: float = 40) -> dict | None:
     """Manda a foto + pergunta e devolve o JSON da resposta (ou None)."""
-    chave = (os.getenv("GEMINI_API_KEY") or "").strip()
-    if not chave or not foto or time.time() < _PAUSA_ATE[0]:
+    if not foto:
         return None
-    corpo = {"contents": [{"parts": [
-        {"inline_data": {"mime_type": mime, "data": base64.b64encode(foto).decode()}},
-        {"text": pergunta + "\nResponda SOMENTE com um objeto JSON, sem texto fora dele."}]}],
-        "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}}
+    return await perguntar_partes([foto, pergunta], mime, timeout)
+
+
+async def perguntar_partes(partes: list, mime: str = "image/jpeg", timeout: float = 60) -> dict | None:
+    """19/12: várias fotos e textos intercalados (bytes = foto, str = texto)."""
+    chave = (os.getenv("GEMINI_API_KEY") or "").strip()
+    if not chave or time.time() < _PAUSA_ATE[0]:
+        return None
+    pp = []
+    for x in partes:
+        if isinstance(x, (bytes, bytearray)):
+            pp.append({"inline_data": {"mime_type": mime, "data": base64.b64encode(bytes(x)).decode()}})
+        elif x:
+            pp.append({"text": str(x)})
+    pp.append({"text": "Responda SOMENTE com um objeto JSON, sem texto fora dele."})
+    corpo = {"contents": [{"parts": pp}],
+             "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}}
     modelos = _MODELO_OK + [m for m in MODELOS if m not in _MODELO_OK]
     async with httpx.AsyncClient(timeout=timeout) as cli:
         for mod in modelos:
@@ -240,3 +252,30 @@ async def ler_itens(foto: bytes, rotina: str, texto: str = "") -> list[dict] | N
             out.append({"item": nome, "quantidade": q, "unidade": str(x.get("unidade") or "")[:12],
                         "validade": str(x.get("validade") or "")[:10] or None})
     return out or None
+
+
+
+# ------------------------------------------------------------------ foto da correção → qual ocorrência foi resolvida
+async def identificar_resolucao(foto_nova: bytes, candidatos: list[dict]) -> dict | None:
+    """candidatos = [{'num': '31', 'texto': 'descrição', 'foto': bytes|None}]. Devolve
+    {'num': '31'|None, 'certeza', 'corrigido': bool, 'motivo'}."""
+    partes = ["FOTO NOVA (depois do conserto), tirada pela manutenção de um restaurante:", foto_nova,
+              "Ocorrências de manutenção em aberto (com a foto do problema, quando houver):"]
+    for c in candidatos:
+        partes.append(f"Ocorrência {c['num']}: {c.get('texto') or '(sem descrição)'}")
+        if c.get("foto"):
+            partes.append(c["foto"])
+    partes.append(
+        "Qual dessas ocorrências a FOTO NOVA mostra (mesmo local/equipamento)? Compare o lugar, o equipamento e "
+        "o problema. Diga também se o problema parece CORRIGIDO na foto nova. Se nenhuma bater, num=null. "
+        "JSON: {\"num\": \"...\"|null, \"certeza\": \"alta\"|\"media\"|\"baixa\", \"corrigido\": true/false, "
+        "\"motivo\": \"até 15 palavras\"}.")
+    j = await perguntar_partes(partes)
+    if not j:
+        return None
+    nums = {str(c["num"]) for c in candidatos}
+    num = str(j.get("num")) if j.get("num") is not None else None
+    if num not in nums or (j.get("certeza") or "").lower() == "baixa":
+        num = None
+    return {"num": num, "certeza": j.get("certeza"), "corrigido": bool(j.get("corrigido")),
+            "motivo": (j.get("motivo") or "")[:120]}

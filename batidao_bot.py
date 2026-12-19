@@ -44,12 +44,22 @@ def _gestor(uid) -> bool:
 
 def _kb_lote(n):
     return Kb([[Bt(f"🔎 Abrir {n} {'item' if n == 1 else 'itens'} no Batidão", callback_data="bt|ok")],
+               [Bt(f"✅ São correções (dar baixa)", callback_data="bt|cor")],
                [Bt("✖️ Descartar estas fotos", callback_data="bt|x")]])
+
+
+def eh_correcao(leg: str) -> bool:
+    t = B.normalizar(leg or "")
+    return bool(leg) and (B.eh_resolvido(leg) or any(p in t for p in ("CORRIGID", "CONSERTAD", "BAIXA", "SOLUCIONAD")))
 
 
 async def receber_foto(update: Update, context: ContextTypes.DEFAULT_TYPE):
     m = update.effective_message
     if not m.photo or not _gestor(update.effective_user.id) or m.reply_to_message:
+        return
+    if eh_correcao(m.caption or ""):  # 19/12: foto do item já corrigido → dar baixa (Solucionada)
+        await cor_adicionar(context.bot, m.chat.id, [{"mid": m.message_id, "file": m.photo[-1].file_id,
+                                                      "leg": m.caption or ""}])
         return
     d = lote()
     agora = time.time()
@@ -70,7 +80,8 @@ async def receber_foto(update: Update, context: ContextTypes.DEFAULT_TYPE):
     n = len(d["fotos"])
     txt = (f"📸 <b>{n} foto(s)</b> para o batidão.\nCada foto vira um item no Leankeep: eu peço a descrição "
            "(se não tiver legenda) e você escolhe área e prioridade de cada uma.\n"
-           "<i>Mandou mais fotos? Elas entram aqui também.</i>")
+           "<i>Mandou mais fotos? Elas entram aqui também. Se forem fotos de itens JÁ CORRIGIDOS, toque em "
+           "✅ São correções (ou mande a foto com a legenda \"corrigido\").</i>")
     if d.get("msg"):
         try:
             await context.bot.edit_message_text(B.limpar_texto(txt), d["chat"], d["msg"], parse_mode=ParseMode.HTML,
@@ -209,6 +220,15 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text(B.limpar_texto(f"🔎 Abrindo <b>{d['total']}</b> item(ns) no batidão, um por vez…"),
                                   parse_mode=ParseMode.HTML)
         await proximo(context.bot, q.message.chat.id)
+    elif op == "cor":  # 19/12: as fotos do lote são de itens já corrigidos
+        fotos = d.get("fotos") or []
+        if not fotos or d.get("rodando"):
+            await q.edit_message_text("Esse lote já foi tratado.")
+            return
+        gravar({})
+        await q.edit_message_text(B.limpar_texto(f"✅ <b>{len(fotos)} foto(s) de correção.</b> Vou ver qual ocorrência "
+                                                 "cada uma resolve…"), parse_mode=ParseMode.HTML)
+        await cor_adicionar(context.bot, q.message.chat.id, fotos)
     elif op == "usar":  # 19/12: usar a descrição sugerida pelo robô
         fila = d.get("fila") or []
         if not fila or not fila[0].get("sug"):
@@ -232,6 +252,133 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
         await proximo(context.bot)
+
+
+# ------------------------------------------------------------------ 19/12: foto da correção → Solucionada
+def _arq_cor():
+    return B.DADOS / "batidao_correcoes.json"
+
+
+def _abertas_lk() -> list[dict]:
+    """Ocorrências do robô que estão no Leankeep e ainda não foram solucionadas (mais recentes primeiro)."""
+    return sorted([o for o in B.oc_dados()["itens"].values()
+                   if (o.get("leankeep") or {}).get("numero")
+                   and o["leankeep"].get("status") not in ("Solucionada", "Excluída no Leankeep")],
+                  key=lambda o: -o["num"])
+
+
+async def cor_adicionar(bot, chat, fotos: list[dict]):
+    c = B.ler(_arq_cor(), {})
+    fila = c.get("fila") or []
+    rodando = bool(fila)
+    fila += [{"mid": f["mid"], "file": f["file"], "leg": f.get("leg", "")} for f in fotos]
+    c.update(fila=fila, chat=chat)
+    B.gravar(_arq_cor(), c)
+    if not rodando:
+        await cor_proximo(bot)
+    else:
+        await bot.send_message(chat, f"➕ Entrou na fila de correções ({len(fila)}).")
+
+
+async def cor_proximo(bot):
+    c = B.ler(_arq_cor(), {})
+    fila = c.get("fila") or []
+    if not fila:
+        return
+    f, chat = fila[0], c["chat"]
+    abertas = _abertas_lk()
+    if not abertas:
+        c["fila"] = []
+        B.gravar(_arq_cor(), c)
+        await bot.send_message(chat, "Não há ocorrências do robô em aberto no Leankeep para dar baixa. "
+                                     "Para outra, use /seguimento NÚMERO e responda com a foto.")
+        return
+    sug = None
+    if B.VISAO.disponivel():
+        try:
+            arq = await bot.get_file(f["file"])
+            nova = bytes(await arq.download_as_bytearray())
+            cands = []
+            for o in abertas[:12]:
+                foto = None
+                if o.get("foto_file") and sum(1 for x in cands if x.get("foto")) < 8:
+                    try:
+                        fo = await bot.get_file(o["foto_file"])
+                        foto = bytes(await fo.download_as_bytearray())
+                    except Exception:
+                        foto = None
+                cands.append({"num": str(o["num"]), "texto": (o.get("texto") or "")[:150], "foto": foto})
+            sug = await B.VISAO.identificar_resolucao(nova, cands)
+        except Exception:
+            B.log.info("Correção: identificação pela foto falhou", exc_info=True)
+    f["sug"] = sug
+    B.gravar(_arq_cor(), c)
+    await _cor_tela(bot, chat, f, abertas)
+
+
+def _rot(o) -> str:
+    return f"#{o['num']} {(o.get('texto') or 'só foto')[:40]} ({o['leankeep']['numero']})"
+
+
+async def _cor_tela(bot, chat, f, abertas, editar=None, lista=False):
+    sug = f.get("sug") or {}
+    o = None if lista else next((x for x in abertas if str(x["num"]) == str(sug.get("num"))), None)
+    if o:
+        txt = (f"🤖 Esta foto parece a <b>{B.esc(_rot(o))}</b>."
+               + (f"\n<i>{B.esc(sug['motivo'])}</i>" if sug.get("motivo") else "")
+               + ("" if sug.get("corrigido") else "\n⚠️ Na foto, o problema <b>não parece corrigido</b>: confira."))
+        linhas = [[Bt("✅ Dar Solucionada no Leankeep", callback_data=f"cr|s|{o['num']}")],
+                  [Bt("🔎 É outra", callback_data="cr|o"), Bt("⏭️ Pular", callback_data="cr|p")]]
+    else:
+        txt = "🔎 <b>Qual ocorrência esta foto resolve?</b>"
+        linhas = [[Bt(_rot(x)[:60], callback_data=f"cr|s|{x['num']}")] for x in abertas[:12]]
+        linhas.append([Bt("⏭️ Pular esta foto", callback_data="cr|p")])
+        if lista and sug.get("num"):
+            linhas.append([Bt("⬅️ Voltar à sugestão", callback_data="cr|v")])
+    if editar:
+        await editar.edit_message_text(B.limpar_texto(txt), parse_mode=ParseMode.HTML, reply_markup=Kb(linhas))
+    else:
+        await bot.send_message(chat, B.limpar_texto(txt), parse_mode=ParseMode.HTML, reply_markup=Kb(linhas),
+                               reply_to_message_id=f["mid"])
+
+
+async def botao_cor(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not _gestor(q.from_user.id):
+        await q.answer("Só o gestor.", show_alert=True)
+        return
+    p = q.data.split("|")
+    c = B.ler(_arq_cor(), {})
+    fila = c.get("fila") or []
+    if not fila:
+        await q.answer("Essa foto já foi tratada.")
+        return
+    f = fila[0]
+    await q.answer()
+    if p[1] == "o":  # escolher outra
+        await _cor_tela(context.bot, c["chat"], f, _abertas_lk(), editar=q, lista=True)
+        return
+    if p[1] == "v":
+        await _cor_tela(context.bot, c["chat"], f, _abertas_lk(), editar=q)
+        return
+    fila.pop(0)
+    B.gravar(_arq_cor(), c)
+    if p[1] == "p":
+        try:
+            await q.edit_message_text("⏭️ Foto pulada.")
+        except Exception:
+            pass
+    elif p[1] == "s":
+        import legado
+        num = p[2]
+        try:
+            await q.edit_message_text(B.limpar_texto(f"✅ Foto da correção da <b>#{num}</b>. Confira e grave:"),
+                                      parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        B._sg_extra(num, foto_file=f["file"])
+        await B.sg_confirmar(context.bot, c["chat"], num, legado.SOLUCIONADA)
+    await cor_proximo(context.bot)
 
 
 # ------------------------------------------------------------------ ocorrências antigas → Leankeep
@@ -258,6 +405,7 @@ async def cmd_sem_leankeep(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def registrar_handlers(app):
     app.add_handler(CallbackQueryHandler(botao, pattern=r"^bt\|"))
+    app.add_handler(CallbackQueryHandler(botao_cor, pattern=r"^cr\|"))
     app.add_handler(CommandHandler(["sem_leankeep", "leankeep_pendentes"], cmd_sem_leankeep))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.PHOTO, receber_foto), group=6)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & filters.REPLY & ~filters.COMMAND,
