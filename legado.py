@@ -715,8 +715,10 @@ ULTIMO_DIAG: list = []  # 19/12: [caminho do arquivo] com o pedaço da página q
 def _guardar_diag(html: str, numero: str):
     try:
         import tempfile
-        i = html.find(numero)
-        trecho = html[max(0, i - 5000):i + 3000] if i >= 0 else html[:8000]
+        # todos os lugares onde o número aparece, menos a caixa de busca
+        pos = [m.start() for m in re.finditer(re.escape(numero), html)
+               if 'SearchText' not in html[max(0, m.start() - 300):m.start()]]
+        trecho = "\n<!-- ===== -->\n".join(html[max(0, i - 4000):i + 2500] for i in pos[:4]) or html[-12000:]
         trecho = re.sub(r'(name="__[A-Z]+"[^>]*value=")[^"]{200,}"', r'\1…"', trecho)
         caminho = os.path.join(tempfile.gettempdir(), f"leankeep_ocorrencia_{numero}.html")
         with open(caminho, "w", encoding="utf-8") as f:
@@ -757,7 +759,22 @@ def codigo_ocorrencia(lg: "Legado", numero: str) -> str:
     cod = _codigo_no_html(pagina0, numero)  # às vezes já está na 1ª página
     if cod:
         return cod
-    _guardar_diag(r2.text if 'r2' in locals() else pagina0, numero)
+    # 19/12: ocorrências do batidão (ex.: M172207) nascem DENTRO da auditoria e não aparecem na busca
+    # do Painel: procura na aba Ocorrências das auditorias mais recentes.
+    paginas_aud = []
+    try:
+        for a in list(reversed(lg.auditorias()))[:8]:
+            ra = lg._get(a["url"])
+            cod = _codigo_no_html(ra.text, numero)
+            if cod:
+                log.info("Leankeep antigo: ocorrência %s achada na auditoria %s", numero, a.get("nome") or a.get("id"))
+                return cod
+            if numero in ra.text:
+                paginas_aud.append(ra.text)
+        diag.append("auditorias: " + ("número aparece, sem link" if paginas_aud else "não está nas 8 últimas"))
+    except Exception as e:
+        diag.append(f"auditorias: {str(e)[:80]}")
+    _guardar_diag(paginas_aud[0] if paginas_aud else (r2.text if 'r2' in locals() else pagina0), numero)
     raise RuntimeError(f"não achei a ocorrência {numero} no Painel de Ocorrências do Leankeep "
                        f"({' | '.join(diag)[:300]})")
 
