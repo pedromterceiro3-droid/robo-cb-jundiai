@@ -152,30 +152,71 @@ async def perguntar_partes(partes: list, mime: str = "image/jpeg", timeout: floa
 
 # ------------------------------------------------------------------ relógio do fechamento
 P_RELOGIO = (
-    "A foto deveria mostrar o relógio/timer de um registro de gás ou da exaustão de uma cozinha de restaurante "
-    "(display digital com data e hora). Leia a DATA e a HORA exatamente como aparecem no display, sem corrigir "
-    "nem adivinhar. JSON: {\"tem_relogio\": true/false, \"legivel\": true/false, \"dia\": int|null, "
-    "\"mes\": int|null, \"ano\": int|null (4 dígitos; se o display mostrar 2 dígitos, some 2000), "
-    "\"hora\": \"HH:MM\"|null, \"certeza\": \"alta\"|\"media\"|\"baixa\"}. "
+    "Foto do FECHAMENTO da cozinha de um restaurante. Normalmente mostra um relógio digital de LED vermelho "
+    "(hora HH:MM:SS em cima; embaixo DIA, MÊS, ANO e temperatura; indicador AM/PM à esquerda da hora) e, às vezes, "
+    "o PAINEL ELÉTRICO da exaustão/insuflamento (caixa bege com botões-luz vermelhos redondos e chaves seletoras "
+    "pretas giratórias). Leia exatamente o que aparece, sem corrigir nem adivinhar.\n"
+    "1) Relógio: data e hora. Diga se o indicador AM ou PM está aceso.\n"
+    "2) Painel (se aparecer): quantas luzes vermelhas estão ACESAS (brilhando) e quantas APAGADAS; quantas chaves "
+    "pretas estão viradas para a ESQUERDA e quantas para a DIREITA (o risco/marca branca da chave indica a posição).\n"
+    "3) Registros de GÁS (se aparecer a tubulação amarela de gás): são 3 manoplas azuis grandes na tubulação "
+    "principal (ignore a valvulinha pequena do manômetro). Para cada uma, diga se está VIRADA PARA BAIXO, "
+    "atravessada/contra o sentido do cano (= FECHADO, o padrão do fechamento) ou ALINHADA ao cano (= ABERTO).\n"
+    "JSON: {\"tem_relogio\": true/false, \"legivel\": true/false, \"dia\": int|null, \"mes\": int|null, "
+    "\"ano\": int|null (4 dígitos), \"hora\": \"HH:MM\"|null, \"am_pm\": \"AM\"|\"PM\"|null, "
+    "\"certeza\": \"alta\"|\"media\"|\"baixa\", \"tem_painel\": true/false, \"luzes_acesas\": int|null, "
+    "\"luzes_apagadas\": int|null, \"chaves_esquerda\": int|null, \"chaves_direita\": int|null, "
+    "\"tem_gas\": true/false, \"registros_fechados\": int|null, \"registros_abertos\": int|null}. "
     "Se não houver data visível no display, use legivel=false.")
 
 
 async def ler_relogio(foto: bytes) -> dict | None:
-    """{'dia','mes','ano','hora','certeza'} só quando a data foi lida com segurança."""
+    """{'dia','mes','ano','hora','am_pm','certeza','painel'} quando a data foi lida com segurança;
+    se só o painel aparecer, devolve {'painel': {...}} sem data."""
     j = await perguntar(foto, P_RELOGIO, tag="relogio")
-    if not j or not j.get("tem_relogio") or not j.get("legivel"):
+    if not j:
         return None
+    painel = None
+    if j.get("tem_painel"):
+        painel = {k: j.get(k) for k in ("luzes_acesas", "luzes_apagadas", "chaves_esquerda", "chaves_direita")}
+    if j.get("tem_gas"):  # 20/12: registros de gás (alavanca atravessada = fechado)
+        painel = dict(painel or {}, gas=True, registros_fechados=j.get("registros_fechados"),
+                      registros_abertos=j.get("registros_abertos"))
+    ok_data = j.get("tem_relogio") and j.get("legivel") and (j.get("certeza") or "").lower() != "baixa"
     try:
         d, m, a = int(j["dia"]), int(j["mes"]), int(j["ano"])
+        if a < 100:
+            a += 2000
+        ok_data = ok_data and 1 <= d <= 31 and 1 <= m <= 12 and 2000 <= a <= 2100
     except Exception:
+        ok_data = False
+    if not ok_data:
+        return {"painel": painel} if painel else None
+    return {"dia": d, "mes": m, "ano": a, "hora": j.get("hora"), "am_pm": j.get("am_pm"),
+            "certeza": j.get("certeza"), "painel": painel}
+
+
+def diferenca_hora(hora: str | None, am_pm: str | None, postada) -> int | None:
+    """19/12: minutos entre a hora do relógio e a hora da foto (o relógio pode estar em 12h com AM/PM)."""
+    import re as _re
+    m = _re.match(r"\s*(\d{1,2})[:h.](\d{2})", str(hora or ""))
+    if not m:
         return None
-    if a < 100:
-        a += 2000
-    if not (1 <= d <= 31 and 1 <= m <= 12 and 2000 <= a <= 2100):
-        return None
-    if (j.get("certeza") or "").lower() == "baixa":
-        return None
-    return {"dia": d, "mes": m, "ano": a, "hora": j.get("hora"), "certeza": j.get("certeza")}
+    h, mi = int(m.group(1)), int(m.group(2))
+    cands = {h % 24}
+    if (am_pm or "").upper() == "PM" and h < 12:
+        cands = {h + 12}
+    elif (am_pm or "").upper() == "AM":
+        cands = {h % 12}
+    elif h <= 12:
+        cands = {h % 12, (h % 12) + 12}
+    alvo = postada.hour * 60 + postada.minute
+    melhor = None
+    for c in cands:
+        dif = abs(c * 60 + mi - alvo)
+        dif = min(dif, 1440 - dif)
+        melhor = dif if melhor is None else min(melhor, dif)
+    return melhor
 
 
 # ------------------------------------------------------------------ medidores (água / gás / energia)

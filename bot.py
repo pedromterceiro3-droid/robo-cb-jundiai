@@ -673,13 +673,20 @@ def _resumo_secoes(dia: date) -> list[str]:
             h = ler(ARQ_FECH_HIST, {}).get(dia.isoformat()) or []
             if not h:
                 L.append("🔒 <b>Fechamento</b>: ❌ ninguém conferiu a data dos relógios")
-            elif all(x["ok"] for x in h):
-                x = h[-1]
-                L.append(f"🔒 <b>Fechamento</b>: relógios com data certa ✅ ({esc(x['quem'])} {x['em']})")
             else:
-                errados = [x for x in h if not x["ok"]]
-                L.append(f"🔒 <b>Fechamento</b>: ⚠️ relógio com data errada ({', '.join(esc(x['mostrado']) for x in errados)})"
-                         + (" – depois corrigido ✅" if h[-1]["ok"] else ""))
+                datas = [x for x in h if not x.get("aviso")]
+                avs = [x for x in h if x.get("aviso")]
+                if datas and all(x["ok"] for x in datas):
+                    x = datas[-1]
+                    L.append(f"🔒 <b>Fechamento</b>: relógios com data certa ✅ ({esc(x['quem'])} {x['em']})")
+                elif datas:
+                    errados = [x for x in datas if not x["ok"]]
+                    L.append(f"🔒 <b>Fechamento</b>: ⚠️ relógio com data errada ({', '.join(esc(x['mostrado']) for x in errados)})"
+                             + (" – depois corrigido ✅" if datas[-1]["ok"] else ""))
+                else:
+                    L.append("🔒 <b>Fechamento</b>: data dos relógios não conferida")
+                for x in avs[-3:]:
+                    L.append(f"   ⚠️ {esc(x['mostrado'])} ({esc(x['quem'])} {x['em']})")
     except Exception:
         log.info("Resumo: fechamento falhou", exc_info=True)
     try:  # ocorrências
@@ -4961,26 +4968,56 @@ async def _fech_perguntar(msg, pergs=None):
 
 
 async def _fech_visao(context, msgs: list):
-    """19/12: lê a data dos relógios nas fotos (Gemini). Se não der para ler, cai nos botões."""
+    """19/12: lê o relógio (data e hora) e o painel da exaustão/insuflamento nas fotos (Gemini).
+    Padrão do fechamento: data de hoje, hora do relógio ≈ hora da foto, luzes vermelhas APAGADAS e
+    chaves pretas para a ESQUERDA. Se não der para ler o relógio, cai nos botões."""
     try:
         await asyncio.sleep(3)  # espera as outras fotos do álbum chegarem
         msg = msgs[0]
         quem = msg.from_user.first_name if msg.from_user else ""
-        lidas, nao = [], 0
+        tol = int(rel_cfg().get("fech_tolerancia_min", 20))
+        lidas, nao, avisos, paineis, criticos = [], 0, [], [], []
         for m in list(msgs)[:6]:
             try:
                 f = await context.bot.get_file(m.photo[-1].file_id)
                 r = await VISAO.ler_relogio(bytes(await f.download_as_bytearray()))
             except Exception:
                 r = None
-            if r:
+            if r and r.get("painel"):
+                paineis.append(r["painel"])
+            if r and r.get("dia"):
                 try:
-                    lidas.append((date(r["ano"], r["mes"], r["dia"]), r.get("hora")))
+                    lidas.append((date(r["ano"], r["mes"], r["dia"]), r.get("hora"), r.get("am_pm")))
                 except ValueError:
                     nao += 1
-            else:
+                postada = (m.date.astimezone(FUSO) if m.date else datetime.now(FUSO))
+                dif = VISAO.diferenca_hora(r.get("hora"), r.get("am_pm"), postada)
+                if dif is not None and dif > tol:
+                    avisos.append(f"⏰ O relógio marca <b>{esc(str(r.get('hora')))}</b>"
+                                  + (f" {esc(r['am_pm'])}" if r.get("am_pm") else "")
+                                  + f", mas a foto é das <b>{postada:%H:%M}</b> ({dif} min de diferença). "
+                                    "Confira se o relógio está certo ou parado.")
+            elif not (r and r.get("painel")):
                 nao += 1
-        if not lidas:
+        for pn in paineis:
+            if pn.get("gas") and (pn.get("registros_abertos") or 0):
+                criticos.append(f"GÁS: {pn['registros_abertos']} manopla(s) azul(is) ABERTA(S) ‼️")
+                avisos.append(f"🟡 No gás há <b>{pn['registros_abertos']} manopla(s) azul(is) ABERTA(S)</b> (alinhada ao "
+                              "cano). No fechamento as 3 devem ficar viradas para baixo, contra o sentido da tubulação.")
+            elif pn.get("gas") and (pn.get("registros_fechados") or 0) < int(rel_cfg().get("fech_gas_registros", 3)):
+                avisos.append(f"📷 No gás só consegui ver <b>{pn.get('registros_fechados') or 0} de "
+                              f"{int(rel_cfg().get('fech_gas_registros', 3))}</b> manoplas azuis. "
+                              "Tire a foto mostrando as 3 e o relógio.")
+            ac, dr = pn.get("luzes_acesas") or 0, pn.get("chaves_direita") or 0
+            if ac:
+                criticos.append(f"EXAUSTÃO/INSUFLAMENTO: {ac} luz(es) vermelha(s) ACESA(S) ‼️")
+                avisos.append(f"🔴 No painel da exaustão há <b>{ac} luz(es) vermelha(s) ACESA(S)</b>: "
+                              "algo ainda está ligado. No fechamento todas devem estar apagadas.")
+            if dr:
+                criticos.append(f"EXAUSTÃO/INSUFLAMENTO: {dr} chave(s) preta(s) para a DIREITA ‼️")
+                avisos.append(f"🔄 No painel há <b>{dr} chave(s) preta(s) para a DIREITA</b>: "
+                              "no fechamento todas devem estar para a esquerda (desligadas).")
+        if not lidas and not paineis:
             await _fech_perguntar(msg)
             return
         pid = f"{msg.message_id}"
@@ -4988,14 +5025,54 @@ async def _fech_visao(context, msgs: list):
         pergs[pid] = {"uid": msg.from_user.id if msg.from_user else None, "foto": msg.message_id,
                       "nome": quem, "em": datetime.now(FUSO).isoformat(), "lido": True}
         gravar(ARQ_FECH_PERG, dict(list(pergs.items())[-60:]))
-        txt = "🤖 <b>Li no relógio</b>: " + " · ".join(f"<b>{d:%d/%m/%Y}</b>" + (f" {esc(str(h))}" if h else "")
-                                                     for d, h in lidas)
-        if nao:
-            txt += f"\n<i>({nao} foto(s) sem relógio legível)</i>"
-        await msg.reply_text(limpar_texto(txt), parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(
+        L = []
+        if lidas:
+            L.append("🤖 <b>Li no relógio</b>: " + " · ".join(
+                f"<b>{d:%d/%m/%Y}</b>" + (f" {esc(str(h))}" if h else "") + (f" {esc(ap)}" if ap and h else "")
+                for d, h, ap in lidas))
+        exa = [p for p in paineis if "luzes_acesas" in p]
+        if exa and not any((p.get("luzes_acesas") or 0) or (p.get("chaves_direita") or 0) for p in exa):
+            L.append("✅ Painel da exaustão/insuflamento: luzes apagadas e chaves para a esquerda.")
+        gas = [p for p in paineis if p.get("gas")]
+        if gas and not any(p.get("registros_abertos") or 0 for p in gas) and all(
+                (p.get("registros_fechados") or 0) >= int(rel_cfg().get("fech_gas_registros", 3)) for p in gas):
+            L.append("✅ Gás: as 3 manoplas azuis viradas para baixo (fechadas).")
+        L += avisos
+        if nao and lidas:
+            L.append(f"<i>({nao} foto(s) sem relógio legível)</i>")
+        await msg.reply_text(limpar_texto("\n".join(L) or "🤖 Vi o painel, mas não o relógio."),
+                             parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(
             [[InlineKeyboardButton("✋ Li errado? Conferir na mão", callback_data=f"fr|{pid}|manual")]]))
-        for dia in dict.fromkeys(d for d, _ in lidas):
-            await _fech_avaliar(dia, quem, lambda t: msg.reply_text(t, parse_mode=ParseMode.HTML), context)
+        if criticos:  # 20/12: item de segurança fora do padrão → alerta forte no grupo (e no privado)
+            alerta = ("🚨🚨🚨 <b>ATENÇÃO!!! FECHAMENTO FORA DO PADRÃO!!!</b> 🚨🚨🚨\n\n"
+                      + "\n".join(f"• <b>{esc(c)}</b> 🚨" for c in criticos)
+                      + "\n\n<b>CORRIJAM AGORA</b> e mandem uma NOVA FOTO aqui ‼️‼️\n"
+                      + "Padrão: manoplas azuis do gás viradas para baixo · luzes vermelhas apagadas · "
+                        "chaves pretas para a esquerda.")
+            try:
+                await msg.reply_text(limpar_texto(alerta), parse_mode=ParseMode.HTML)
+            except Exception:
+                log.warning("Fechamento: alerta forte no grupo falhou", exc_info=True)
+        if avisos and CFG.get("gestor_chat_id"):
+            try:
+                await enviar(context.bot, CFG["gestor_chat_id"],
+                             ("🚨🚨🚨 " if criticos else "🔒 ") + f"<b>Fechamento</b> ({esc(quem)}):\n" + "\n".join(avisos))
+            except Exception:
+                pass
+        try:  # histórico para o resumo da manhã
+            h = ler(ARQ_FECH_HIST, {})
+            base = (datetime.now(FUSO) - timedelta(hours=4)).date().isoformat()
+            for av in avisos:
+                h.setdefault(base, []).append({"quem": quem, "em": datetime.now(FUSO).strftime("%H:%M"),
+                                              "mostrado": re.sub(r"<[^>]+>", "", av)[:80], "ok": False, "aviso": True})
+            gravar(ARQ_FECH_HIST, dict(sorted(h.items())[-20:]))
+        except Exception:
+            pass
+        if lidas:
+            for dia in dict.fromkeys(d for d, _, _ in lidas):
+                await _fech_avaliar(dia, quem, lambda t: msg.reply_text(t, parse_mode=ParseMode.HTML), context)
+        else:
+            await _fech_perguntar(msg)
     except Exception:
         log.warning("Fechamento: leitura do relógio pela foto falhou", exc_info=True)
         try:
