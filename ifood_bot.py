@@ -114,7 +114,7 @@ def kb_painel():
         [Bt("Taxa −R$1", callback_data="if|c|x|-1"), Bt("+R$1", callback_data="if|c|x|1"),
          Bt("+R$2", callback_data="if|c|x|2")],
         [Bt("↩️ Voltar ao tempo/taxa padrão", callback_data="if|c|p|0")],
-        [Bt("📋 Ver tabela por raio", callback_data="if|tab")],
+        [Bt("📸 Foto do portal", callback_data="if|foto"), Bt("📋 Tabela por raio", callback_data="if|tab")],
         [Bt("🔄 Atualizar agora", callback_data="if|ler"), Bt("⬅️ Voltar", callback_data="if|fim")],
     ])
 
@@ -131,6 +131,34 @@ def texto_tabela(i: dict) -> str:
     if len(L) == 2:
         L.append("Ainda sem leitura das lojas. Toque em 🔄 Atualizar agora e espere 1–3 minutos.")
     return "\n".join(L).rstrip()
+
+
+async def enviar_fotos(bot, chat, i: dict, lojas: list, topico=None) -> int:
+    """Manda o recorte "Tempo e taxa" do portal de cada loja (tirado pelo notebook na última leitura)."""
+    import base64
+    import io
+    from telegram import InputMediaPhoto
+    midias = []
+    for lid in lojas:
+        l = (i.get("lojas") or {}).get(lid) or {}
+        if not l.get("foto"):
+            continue
+        try:
+            hora = datetime.fromisoformat(l["lido"]).astimezone(B.FUSO).strftime("%d/%m %H:%M")
+        except Exception:
+            hora = "?"
+        leg = f"🛵 {NOMES[lid]} – portal do iFood às {hora}"
+        if l.get("aviso"):
+            leg += f"\n⚠️ {l['aviso']}"
+        midias.append(InputMediaPhoto(io.BytesIO(base64.b64decode(l["foto"])), caption=leg[:1024]))
+    if not midias:
+        return 0
+    extra = {"message_thread_id": topico} if topico else {}
+    if len(midias) == 1:
+        await bot.send_photo(chat, midias[0].media, caption=midias[0].caption, **extra)
+    else:
+        await bot.send_media_group(chat, midias, **extra)
+    return len(midias)
 
 
 def descrever(acao: str, n: int) -> str:
@@ -162,7 +190,7 @@ async def cmd_ifood(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(B.limpar_texto(t), parse_mode=ParseMode.HTML, reply_markup=kb_painel())
 
 
-async def pedir(bot, dados: dict, origem: str, chat, msg_id, texto: str):
+async def pedir(bot, dados: dict, origem: str, chat, msg_id, texto: str, topico=None):
     import ac_local
     try:
         p = await asyncio.to_thread(ac_local.novo_pedido_tipo, "ifood", dados, origem)
@@ -172,7 +200,7 @@ async def pedir(bot, dados: dict, origem: str, chat, msg_id, texto: str):
         return
     await bot.edit_message_text(B.limpar_texto(texto), chat, msg_id, parse_mode=ParseMode.HTML)
     pend = B.ler(_arq("ifood_pendentes.json"), {})
-    pend[p["id"]] = {"chat": chat, "msg": msg_id, "texto": texto, "ts": time.time()}
+    pend[p["id"]] = {"chat": chat, "msg": msg_id, "texto": texto, "ts": time.time(), "topico": topico}
     B.gravar(_arq("ifood_pendentes.json"), pend)
 
 
@@ -196,6 +224,18 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             t = texto_painel(None, str(e))
         await _mostrar(q, t, Kb([[Bt("⬅️ Voltar", callback_data="if|menu")]]) if op == "tab" else kb_painel())
         return
+    if op == "foto":
+        try:
+            i = await asyncio.to_thread(retrato)
+        except Exception as e:
+            await q.message.reply_text(f"⚠️ {e}")
+            return
+        enviadas = await enviar_fotos(context.bot, q.message.chat_id, i, ORDEM,
+                                      getattr(q.message, "message_thread_id", None))
+        if not enviadas:
+            await q.message.reply_text("📸 Ainda não tenho foto do portal. Toque em 🔄 Atualizar agora e tente "
+                                       "de novo em 1–3 minutos.")
+        return
     if op == "c":  # confirmar
         acao, n = partes[2], int(partes[3])
         t = (f"🛵 <b>Coco Bambu Jundiaí</b>\nConfirma <b>{descrever(acao, n)}</b>?\n\n"
@@ -209,11 +249,13 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         dados = {"loja": ALTERAVEL, "acao": {"t": "tempo", "x": "taxa", "p": "padrao"}[acao], "passos": n}
         t = (f"⏳ <b>iFood – Coco Bambu Jundiaí</b>: {descrever(acao, n)}\n"
              f"Pedido por {B.esc(nome)}. O notebook da loja faz em 1–3 minutos; esta mensagem mostra o resultado.")
-        await pedir(context.bot, dados, f"ifood:{nome}", q.message.chat_id, q.message.message_id, t)
+        await pedir(context.bot, dados, f"ifood:{nome}", q.message.chat_id, q.message.message_id, t,
+                    getattr(q.message, "message_thread_id", None))
         return
     if op == "ler":
         t = "⏳ <b>iFood</b>: lendo as 3 lojas agora (1–3 minutos)…"
-        await pedir(context.bot, {"acao": "ler"}, f"ifood:{nome}", q.message.chat_id, q.message.message_id, t)
+        await pedir(context.bot, {"acao": "ler"}, f"ifood:{nome}", q.message.chat_id, q.message.message_id, t,
+                    getattr(q.message, "message_thread_id", None))
         return
 
 
@@ -240,6 +282,12 @@ async def vigiar(context: ContextTypes.DEFAULT_TYPE):
                                                     reply_markup=kb_painel())
             except Exception:
                 B.log.exception("iFood: não consegui responder o pedido")
+            if f and f.get("ok"):
+                try:  # depois de uma mudança (ou leitura), a foto do portal mostra como ficou
+                    lojas = ORDEM if "lendo as 3 lojas" in p["texto"] else [ALTERAVEL]
+                    await enviar_fotos(context.bot, p["chat"], i, lojas, p.get("topico"))
+                except Exception:
+                    B.log.exception("iFood: foto do resultado falhou")
             pend.pop(pid)
             mudou = True
         if mudou:

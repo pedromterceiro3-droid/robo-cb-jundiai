@@ -244,7 +244,51 @@ def ler_entrega(page) -> dict:
     d = page.evaluate(JS_TABELA)
     linhas = [{"raio": x.get("raio", ""), "tempo": int(_num(x.get("time"))), "taxa": round(_num(x.get("fee")), 2)}
               for x in d.get("linhas", [])]
-    return {"editavel": bool(d.get("editavel")), "parceira": bool(d.get("parceira")), "linhas": linhas}
+    out = {"editavel": bool(d.get("editavel")), "parceira": bool(d.get("parceira")), "linhas": linhas}
+    foto = foto_tempo_taxa(page)
+    if foto:
+        out["foto"] = foto
+    return out
+
+
+JS_RECORTE = r"""
+() => {
+  const h = [...document.querySelectorAll('h1,h2,h3,h4,div,span,p')]
+    .find(e => (e.innerText || '').trim() === 'Tempo e taxa' && e.children.length === 0)
+    || [...document.querySelectorAll('*')].find(e => (e.innerText || '').trim() === 'Tempo e taxa');
+  if (!h) return null;
+  const r0 = h.getBoundingClientRect();
+  let fim = r0.bottom;
+  const ins = document.querySelectorAll('input[name^="parameters"]');
+  if (ins.length) fim = Math.max(...[...ins].map(i => i.getBoundingClientRect().bottom));
+  else {
+    const taxas = [...document.querySelectorAll('*')].filter(e => e.children.length === 0 && /^R\$ ?[\d.,]+$/.test((e.innerText || '').trim()));
+    if (taxas.length) fim = Math.max(...taxas.map(e => e.getBoundingClientRect().bottom));
+  }
+  return {x: Math.max(0, r0.left - 16), y: Math.max(0, r0.top - 16), w: 720, h: Math.min(2400, fim - r0.top + 32)};
+}
+"""
+
+
+def foto_tempo_taxa(page) -> str | None:
+    """Recorte da seção "Tempo e taxa" (JPEG em base64) para o Telegram. Aumenta a janela para caber a tabela."""
+    import base64
+    try:
+        page.set_viewport_size({"width": 1280, "height": 2600})
+        page.wait_for_timeout(1200)
+        r = page.evaluate(JS_RECORTE)
+        if not r or r["h"] < 60:
+            return None
+        jpg = page.screenshot(type="jpeg", quality=60, clip={"x": r["x"], "y": r["y"], "width": r["w"], "height": r["h"]})
+        return base64.b64encode(jpg).decode()
+    except Exception as e:
+        _diario(f"foto da tabela falhou: {str(e)[:120]}")
+        return None
+    finally:
+        try:
+            page.set_viewport_size({"width": 1280, "height": 900})
+        except Exception:
+            pass
 
 
 def ler_loja(page, loja_id: str) -> dict:
