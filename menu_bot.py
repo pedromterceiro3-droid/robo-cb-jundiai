@@ -52,6 +52,9 @@ SECOES = {
         ("ac_evitar", "🚫 Aparelhos a evitar", "Quais? (ex.: WC) – ou sem complemento para ver", True),
         ("ac_teste_aviso", "🔔 Testar aviso", None, False),
     ]),
+    "if": ("🛵 iFood", [
+        ("ifood", "🛵 Painel do iFood (tempo e taxa)", None, False),
+    ]),
     "tg": ("🍽️ Tagme / Salão", [
         ("fila", "👥 Fila de espera", None, False),
         ("reservas", "📖 Reservas", "Qual dia? (hoje, amanha, ontem, agora ou 25/12) – ou sem complemento", True),

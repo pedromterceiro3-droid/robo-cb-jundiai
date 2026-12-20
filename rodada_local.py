@@ -64,6 +64,12 @@ def main():
     except Exception as e:
         print(f"AC falhou: {e}")
         ret["ac"] = {"gerado": datetime.now(timezone.utc).isoformat(), "unidades": [], "erro": str(e)[:200]}
+    try:  # iFood (portal do parceiro): nunca atrapalha a Tagme nem o ar
+        import ifood_local
+        ret["ifood"] = ifood_local.rodada_notebook(GUARDA)
+    except Exception as e:
+        print(f"iFood falhou: {e}")
+        ret["ifood"] = {"gerado": datetime.now(timezone.utc).isoformat(), "lojas": {}, "erro": str(e)[:200]}
     b = TL.cifrar(ret)
     saida.write_bytes(b)
     copia.write_bytes(b)

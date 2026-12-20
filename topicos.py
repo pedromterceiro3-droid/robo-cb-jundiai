@@ -24,10 +24,12 @@ AREAS = {
     "tagme": "🍽️ Tagme",
     "bar": "🍹 Bar",
     "seg": "🔧 Seguimento",
+    "ifood": "🛵 iFood",
 }
 MODULOS = {"ac_bot": "ar", "ac_local": "ar", "acsmart": "ar", "ac_imagem": "ar",
            "bar": "bar", "plano_bot": "fin", "plano_manut": "fin", "nfs_bot": "fin", "todo": "fin",
-           "fila_imagem": "tagme", "tagme": "tagme", "tagme_local": "tagme"}
+           "fila_imagem": "tagme", "tagme": "tagme", "tagme_local": "tagme",
+           "ifood_bot": "ifood", "ifood_local": "ifood"}
 PALAVRAS_TAGME = ("fila", "reserva", "tagme", "cardapio")
 _IGNORAR = {"topicos", "telegram", "asyncio", "httpx"}
 

@@ -186,6 +186,12 @@ async def tique_rapido(app):
         await ac_bot.vigiar(ctx(app))
     except Exception:
         log.exception("Erro no ar-condicionado")
+    try:
+        import ifood_bot
+        if ifood_bot.B:
+            await ifood_bot.vigiar(ctx(app))
+    except Exception:
+        log.exception("Erro no iFood")
 
 
 async def escutar(app, estado, segundos: int, tique=None):

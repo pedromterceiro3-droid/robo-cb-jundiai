@@ -6,3 +6,4 @@ pillow
 openpyxl
 cryptography
 curl_cffi
+playwright

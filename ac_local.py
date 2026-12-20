@@ -137,6 +137,18 @@ def novo_pedido(ligar: bool, unidades: list[dict], origem: str, temp: float | No
          "origem": origem}
     if temp is not None:
         p["temp"] = float(temp)
+    return gravar_pedido(p)
+
+
+def novo_pedido_tipo(tipo: str, dados: dict, origem: str) -> dict:
+    """Pedido de outro módulo do notebook (ex.: tipo "ifood"). O ar ignora pedidos com "tipo"."""
+    p = {"id": uuid.uuid4().hex[:12], "ts": datetime.now(timezone.utc).isoformat(), "tipo": tipo,
+         "origem": origem, **dados}
+    return gravar_pedido(p)
+
+
+def gravar_pedido(p: dict) -> dict:
+    """Acrescenta o pedido ao arquivo cifrado do ramo "pedidos" (com novas tentativas se o GitHub falhar)."""
     for tentativa in range(6):
         if tentativa:
             time.sleep(min(2 * tentativa, 8))
@@ -206,7 +218,7 @@ def rodada_notebook(guarda: Path) -> dict:
         pedidos = []
         print(f"AC: não li os pedidos: {e}")
         _diario(f"não li os pedidos: {str(e)[:200]}")
-    novos = [p["id"] for p in pedidos if p["id"] not in feitos]
+    novos = [p["id"] for p in pedidos if p["id"] not in feitos and not p.get("tipo")]
     if novos:
         _diario(f"pedidos novos: {', '.join(novos)}")
     # login recusado: espera 30 min antes de tentar de novo (tentar a cada minuto pode BLOQUEAR o usuário
@@ -238,7 +250,7 @@ def rodada_notebook(guarda: Path) -> dict:
         por_id = {u["id"]: u for u in unid}
         mexeu = False
         for p in pedidos:
-            if p["id"] in feitos:
+            if p["id"] in feitos or p.get("tipo"):  # pedidos de outros módulos (iFood…) não são do ar
                 continue
             idade = (datetime.now(timezone.utc) - datetime.fromisoformat(p["ts"])).total_seconds() / 60
             if idade > VALIDADE_PEDIDO_MIN:
@@ -263,6 +275,8 @@ def rodada_notebook(guarda: Path) -> dict:
             unid = c.unidades()
             por_id = {u["id"]: u for u in unid}
             for p in pedidos:  # confere se ficou como pedido
+                if p.get("tipo"):
+                    continue
                 f = feitos.get(p["id"])
                 if f and f.get("ok") and f.get("msg") == "enviado à central":
                     if p.get("temp") is not None:

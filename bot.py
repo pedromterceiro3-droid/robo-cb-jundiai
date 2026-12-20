@@ -7094,6 +7094,9 @@ def montar_app(token: str) -> Application:
     import ac_bot as ACB
     ACB.setup(_sys.modules[__name__])
     ACB.registrar_handlers(app)
+    import ifood_bot as IFB  # 20/12: painel do iFood (tempo/taxa do CB Jundiaí; Express e Dani só consulta)
+    IFB.setup(_sys.modules[__name__])
+    IFB.registrar_handlers(app)
     import voz as VOZ  # comando de voz do ar (áudio → Whisper → confirmação)
     VOZ.setup(_sys.modules[__name__], ACB)
     VOZ.registrar_handlers(app)
