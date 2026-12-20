@@ -128,6 +128,8 @@ def texto_tabela(i: dict) -> str:
         L.append(f"<b>{NOMES[lid]}</b>")
         L += [f"• {B.esc(x['raio'])}: {x['tempo']} min · {_rs(x['taxa'])}" for x in l.get("linhas", [])]
         L.append("")
+    if len(L) == 2:
+        L.append("Ainda sem leitura das lojas. Toque em 🔄 Atualizar agora e espere 1–3 minutos.")
     return "\n".join(L).rstrip()
 
 

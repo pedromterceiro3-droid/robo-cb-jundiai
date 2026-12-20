@@ -125,9 +125,23 @@ def _esperar_texto(page, padrao: str, seg: float = 30) -> bool:
     return False
 
 
+JS_LOJA_ATUAL = r"""
+() => {
+  const nomes = [...document.querySelectorAll('button')]
+    .filter(b => !b.closest('[role="dialog"]'))
+    .map(b => (b.innerText || b.getAttribute('aria-label') || '').trim())
+    .filter(t => /^(Coco Bambu|Dani Cozinha)/i.test(t) && t.length < 60);
+  return nomes[0] || '';
+}
+"""
+
+
 def loja_atual(page) -> str:
-    primeira = (_texto(page).strip().split("\n") or [""])[0].strip()
-    return primeira
+    """Nome da loja no botão do cabeçalho (não a 1ª linha da página: lá fica a barra lateral)."""
+    try:
+        return page.evaluate(JS_LOJA_ATUAL) or ""
+    except Exception:
+        return ""
 
 
 def _bate_nome(atual: str, loja_id: str) -> bool:
@@ -139,8 +153,10 @@ def _bate_nome(atual: str, loja_id: str) -> bool:
 def _abrir_menu_loja(page):
     """O nome da loja no cabeçalho é um botão: abre o balão (situação + "Trocar loja")."""
     atual = loja_atual(page)
-    bt = page.get_by_role("button", name=atual, exact=True)
-    (bt.first if bt.count() else page.get_by_text(atual, exact=True).first).click()
+    if not atual:
+        raise RuntimeError("não achei o nome da loja no topo do portal")
+    bt = page.locator("button").filter(has_text=atual)
+    bt.first.click()
     page.wait_for_timeout(1200)
 
 
