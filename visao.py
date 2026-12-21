@@ -19,10 +19,24 @@ log = logging.getLogger("visao")
 
 API = "https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
 # o primeiro que existir na conta é usado (nomes de modelo mudam com o tempo)
-MODELOS = [m.strip() for m in (os.getenv("GEMINI_MODELO") or "").split(",") if m.strip()] + [
-    "gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash"]
+# 20/12: no plano grátis o Flash só aceita ~20 fotos/dia; o Flash-Lite aceita ~500/dia (cotas separadas).
+# Então o Lite lê quase tudo e o Flash fica para o que é mais delicado (fechamento e conclusões),
+# e cada um serve de reserva do outro quando bate o limite.
+_EXTRA = [m.strip() for m in (os.getenv("GEMINI_MODELO") or "").split(",") if m.strip()]
+LITE = ["gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+FLASH = ["gemini-flash-latest"]
+TAGS_FORTES = {"relogio", "conclusao"}
+MODELOS = _EXTRA + LITE + FLASH  # (só para exibir no /gemini_uso)
 _MODELO_OK: list[str] = []
-_PAUSA_ATE = [0.0]
+_PAUSA_ATE = [0.0]           # pausa geral (chave recusada)
+_PAUSA_MOD: dict[str, float] = {}  # pausa por modelo (limite atingido naquele modelo)
+
+
+def _ordem(tag: str) -> list[str]:
+    base = (FLASH + LITE) if tag in TAGS_FORTES else (LITE + FLASH)
+    lst = _EXTRA + [m for m in base if m not in _EXTRA]
+    agora = time.time()
+    return [m for m in lst if _PAUSA_MOD.get(m, 0) < agora]
 
 
 # ------------------------------------------------------------------ 19/12: contador de uso (/gemini_uso)
@@ -114,7 +128,10 @@ async def perguntar_partes(partes: list, mime: str = "image/jpeg", timeout: floa
     pp.append({"text": "Responda SOMENTE com um objeto JSON, sem texto fora dele."})
     corpo = {"contents": [{"parts": pp}],
              "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}}
-    modelos = _MODELO_OK + [m for m in MODELOS if m not in _MODELO_OK]
+    modelos = _ordem(tag)
+    if not modelos:
+        await _contar("limite", tag=tag)
+        return None
     async with httpx.AsyncClient(timeout=timeout) as cli:
         for mod in modelos:
             r = None
@@ -132,11 +149,12 @@ async def perguntar_partes(partes: list, mime: str = "image/jpeg", timeout: floa
                 continue  # este modelo está fora do ar agora: tenta o próximo da lista
             if r.status_code == 404:
                 continue  # modelo não existe mais: tenta o próximo
-            if r.status_code == 429:
-                log.info("Gemini: limite gratuito atingido; pausa de 10 min")
-                _PAUSA_ATE[0] = time.time() + 600
+            if r.status_code == 429:  # limite deste modelo: pausa só ele e tenta o outro
+                diario = "PerDay" in r.text or "per day" in r.text.lower()
+                log.info("Gemini: limite do %s (%s); tentando o próximo", mod, "diário" if diario else "por minuto")
+                _PAUSA_MOD[mod] = time.time() + (3 * 3600 if diario else 90)
                 await _contar("limite", mod, tag)
-                return None
+                continue
             if r.status_code in (400, 401, 403):
                 log.warning("Gemini recusou (%s): %s", r.status_code, r.text[:160])
                 if r.status_code in (401, 403):
@@ -147,8 +165,7 @@ async def perguntar_partes(partes: list, mime: str = "image/jpeg", timeout: floa
                 log.info("Gemini: erro %s", r.status_code)
                 await _contar("erro", mod, tag)
                 return None
-            if mod not in _MODELO_OK:
-                _MODELO_OK[:] = [mod]
+            _MODELO_OK[:] = [mod]
             await _contar("ok", mod, tag)
             try:
                 partes = r.json()["candidates"][0]["content"]["parts"]
