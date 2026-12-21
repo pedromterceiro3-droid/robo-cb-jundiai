@@ -244,6 +244,8 @@ def kb_unidades(ac, area_i: int | None = None):
             grupo.append(Bt(f"⚪ Desligar todos ({on})", callback_data=f"ac|c|0|a{area_i}|{volta}"))
         if grupo:
             linhas.append(grupo)
+        if len(u) > 1:  # 20/12: marcar vários aparelhos deste salão (☑️) e ligar/desligar só os marcados
+            linhas.append([Bt("☑️ Escolher vários para ligar/desligar", callback_data=f"ac|sk|ld|U|{1 << area_i}|0")])
         linhas.append([Bt("⬅️ Áreas", callback_data="ac|a"), Bt("☰ Menu do ar", callback_data="ac|menu")])
     else:
         if on:
@@ -1547,10 +1549,19 @@ def tela_sel(ac, modo: str, nivel: str, amask: int, umask: int):
     if extra:
         linhas.append(extra)
     if nivel == "U":
-        linhas.append([Bt("⬅️ Voltar às áreas", callback_data=cb("A", amask, 0)),
-                       Bt("☰ Menu do ar", callback_data="ac|menu")])
+        so_uma = [i for i in range(len(AI.ORDEM)) if amask == (1 << i)]
+        if so_uma and modo == "ld":  # veio do painel de um salão: volta para ele
+            linhas.append([Bt(f"⬅️ Voltar ao {AI.ORDEM[so_uma[0]].replace('Salão ', '')}",
+                              callback_data=f"ac|ar|{so_uma[0]}"),
+                           Bt("☰ Menu do ar", callback_data="ac|menu")])
+        else:
+            linhas.append([Bt("⬅️ Voltar às áreas", callback_data=cb("A", amask, 0)),
+                           Bt("☰ Menu do ar", callback_data="ac|menu")])
     else:
         linhas.append([Bt("⬅️ Voltar", callback_data="ac|menu")])
+    if nivel == "U" and modo == "ld" and any(amask == (1 << i) for i in range(len(AI.ORDEM))):
+        titulo = f"🔌 {_areas_mask(amask)[0]}"
+        ajuda = "Toque nos aparelhos para marcar (☑️) e depois escolha <b>Ligar</b> ou <b>Desligar</b> os marcados."
     legenda_ = "\nLegenda: 🟢 ligado · ⚪ desligado · 🔴 com erro" if nivel == "U" else ""
     marcados = f"\n\nMarcados: <b>{len(sel)}</b> aparelho(s)." if sel else ""
     return f"<b>{titulo}</b>\n{ajuda}{legenda_}{marcados}", Kb(linhas)
