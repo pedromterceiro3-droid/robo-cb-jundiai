@@ -189,7 +189,11 @@ P_RELOGIO = (
     "3) Registros de GÁS (se aparecer a tubulação amarela de gás): são 3 manoplas azuis grandes na tubulação "
     "principal (ignore a valvulinha pequena do manômetro). Para cada uma, diga se está VIRADA PARA BAIXO, "
     "atravessada/contra o sentido do cano (= FECHADO, o padrão do fechamento) ou ALINHADA ao cano (= ABERTO).\n"
-    "JSON: {\"tem_relogio\": true/false, \"legivel\": true/false, \"dia\": int|null, \"mes\": int|null, "
+    "0) ANTES DE TUDO, classifique a foto em \"tipo\": \"exaustao\" = o quadro/painel de comando da "
+    "exaustão e insuflamento (botões-luz vermelhos e chaves pretas); \"gas\" = a tubulação/cavalete AMARELO de gás "
+    "com as 3 MANOPLAS AZUIS; \"outro\" = qualquer outra coisa (portas, medidor/relógio de consumo de gás na "
+    "caixa amarela SEM manoplas azuis, quadros de disjuntores, câmaras, cozinha, salão etc.). Na dúvida, \"outro\".\n"
+    "JSON: {\"tipo\": \"exaustao\"|\"gas\"|\"outro\", \"tem_relogio\": true/false, \"legivel\": true/false, \"dia\": int|null, \"mes\": int|null, "
     "\"ano\": int|null (4 dígitos), \"hora\": \"HH:MM\"|null, \"am_pm\": \"AM\"|\"PM\"|null, "
     "\"certeza\": \"alta\"|\"media\"|\"baixa\", \"tem_painel\": true/false, \"luzes_acesas\": int|null, "
     "\"luzes_apagadas\": int|null, \"chaves_esquerda\": int|null, \"chaves_direita\": int|null, "
@@ -203,6 +207,8 @@ async def ler_relogio(foto: bytes) -> dict | None:
     j = await perguntar(foto, P_RELOGIO, tag="relogio")
     if not j:
         return None
+    if str(j.get("tipo") or "").lower() == "outro":  # 21/12: porta, medidor, quadro de disjuntores…: não é do controle
+        return {"outro": True}
     painel = None
     if j.get("tem_painel"):
         painel = {k: j.get(k) for k in ("luzes_acesas", "luzes_apagadas", "chaves_esquerda", "chaves_direita")}

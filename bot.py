@@ -4977,12 +4977,19 @@ async def _fech_visao(context, msgs: list):
         quem = msg.from_user.first_name if msg.from_user else ""
         tol = int(rel_cfg().get("fech_tolerancia_min", 20))
         lidas, nao, avisos, paineis, criticos = [], 0, [], [], []
+        outras, falhas = 0, 0
         for m in list(msgs)[:6]:
             try:
                 f = await context.bot.get_file(m.photo[-1].file_id)
                 r = await VISAO.ler_relogio(bytes(await f.download_as_bytearray()))
             except Exception:
                 r = None
+            if r is None:
+                falhas += 1
+                continue
+            if r.get("outro"):  # 21/12: só a exaustão/insuflamento e o gás (manoplas azuis) contam
+                outras += 1
+                continue
             if r and r.get("painel"):
                 paineis.append(r["painel"])
             if r and r.get("dia"):
@@ -5018,8 +5025,13 @@ async def _fech_visao(context, msgs: list):
                 avisos.append(f"🔄 No painel há <b>{dr} chave(s) preta(s) para a DIREITA</b>: "
                               "no fechamento todas devem estar para a esquerda (desligadas).")
         if not lidas and not paineis:
-            await _fech_perguntar(msg)
-            return
+            if falhas and not outras:  # o robô não conseguiu ler: pergunta na mão, no máximo 1 vez a cada 60 min
+                arq_m = DADOS / "fech_manual.json"
+                ult = ler(arq_m, {}).get("ultima") or ""
+                if not ult or datetime.now(FUSO) - datetime.fromisoformat(ult) > timedelta(minutes=60):
+                    await _fech_perguntar(msg)
+                    gravar(arq_m, {"ultima": datetime.now(FUSO).isoformat()})
+            return  # fotos de outras coisas (portas, medidor, quadros): o robô não comenta
         pid = f"{msg.message_id}"
         pergs = ler(ARQ_FECH_PERG, {})
         pergs[pid] = {"uid": msg.from_user.id if msg.from_user else None, "foto": msg.message_id,
@@ -5040,6 +5052,8 @@ async def _fech_visao(context, msgs: list):
         L += avisos
         if nao and lidas:
             L.append(f"<i>({nao} foto(s) sem relógio legível)</i>")
+        if outras:
+            L.append(f"<i>({outras} foto(s) de outras partes do fechamento: não conferidas pelo robô)</i>")
         await msg.reply_text(limpar_texto("\n".join(L) or "🤖 Vi o painel, mas não o relógio."),
                              parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(
             [[InlineKeyboardButton("✋ Li errado? Conferir na mão", callback_data=f"fr|{pid}|manual")]]))
