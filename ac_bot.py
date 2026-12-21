@@ -169,6 +169,7 @@ def kb_menu():
                [Bt("🔓 Ligar fora do horário programado", callback_data="ac|lf")],
                [Bt("🧪 Testar equipamentos", callback_data="ac|tt"), Bt("🤖 Automático 23°", callback_data="ac|au|v")],
                [Bt("🚀 Turbo 19°", callback_data="ac|tb"), Bt("🌿 Econômico 23,5°", callback_data="ac|ec")],
+               [Bt(_rotulo_pre(), callback_data="ac|pr|v")],
                [_botao_livre()],
                [Bt("🔄 Atualizar", callback_data="ac|mr"), Bt("Fechar", callback_data="ac|x")]])
 
@@ -181,6 +182,7 @@ def kb_principal():
                [Bt("🔓 Ligar fora do horário programado", callback_data="ac|lf")],
                [Bt("🧪 Testar equipamentos", callback_data="ac|tt"), Bt("🤖 Automático 23°", callback_data="ac|au|v")],
                [Bt("🚀 Turbo 19°", callback_data="ac|tb"), Bt("🌿 Econômico 23,5°", callback_data="ac|ec")],
+               [Bt(_rotulo_pre(), callback_data="ac|pr|v")],
                [_botao_livre()]])
 
 
@@ -547,6 +549,24 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.message.reply_text(B.limpar_texto(txt), parse_mode=ParseMode.HTML, reply_markup=kb)
         except Exception:
             pass
+    elif acao == "pr":  # 20/12: "Abertura de casa" (liga alguns aparelhos 8:30–10:00 a 22°)
+        op = partes[2] if len(partes) > 2 else "v"
+        c = pre_cfg()
+        hoje = _agora().date()
+        quem_ = q.from_user.first_name if q.from_user else "?"
+        if op == "on":
+            c.update({"ativo": True, "so_dia": None})
+        elif op == "off":
+            c.update({"ativo": False, "so_dia": None})
+        elif op == "um":
+            c.update({"so_dia": _pre_dia_unico().isoformat()})
+        if op in ("on", "off", "um"):
+            c["por"] = f"{quem_} em {_agora():%d/%m %H:%M}"
+            B.gravar(_arq("ac_pre.json"), c)
+            await q.answer("Pronto ✅")
+        else:
+            await q.answer()
+        await mostrar(*tela_pre(ac))
     elif acao in ("tb", "ec"):  # 17/12 TURBO / ECONÔMICO: todos os aparelhos do salão ligados (áreas do automático)
         await q.answer()
         padrao = sum(1 << i for i, a in enumerate(AI.ORDEM) if a in AUTO_AREAS)
@@ -1031,6 +1051,10 @@ async def vigiar(context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         B.log.exception("AC: controle automático falhou")
     if not solto:
+        try:
+            await pre_tick(bot, ac, est)
+        except Exception:
+            B.log.exception("AC: abertura de casa falhou")
         await bloqueio_tick(bot, ac, est)
         await alertas_tick(bot, ac, est)
     await painel_tick(bot, ac, est)
@@ -1675,6 +1699,130 @@ async def teste_tick(bot, ac, est):
     est["teste"] = None
 
 
+# ------------------------------------------------------------------ 20/12: "Abertura de casa" (pré-resfriamento da manhã)
+# Liga alguns aparelhos a 22° das 8:30 às 10:00: a equipe trabalha sem calor e ajuda a secar o chão.
+PRE_PADRAO = {"ativo": False, "so_dia": None, "inicio": "08:30", "fim": "10:00", "temp": 22,
+              "aparelhos": ["JERI 01", "JERI 03", "BAR", "CANOA 01", "CANOA 04"]}
+
+
+def pre_cfg() -> dict:
+    return {**PRE_PADRAO, **(B.ler(_arq("ac_pre.json"), {}) or {})}
+
+
+def _pre_hm(txt):
+    h, m = map(int, txt.split(":"))
+    return _agora().replace(hour=h, minute=m, second=0, microsecond=0)
+
+
+def _pre_dia_unico():
+    """"Só uma vez": hoje, se ainda dá tempo (antes do fim); senão amanhã."""
+    c = pre_cfg()
+    return _agora().date() if _agora() < _pre_hm(c["fim"]) else _agora().date() + timedelta(days=1)
+
+
+def pre_vale(dia) -> bool:
+    c = pre_cfg()
+    return bool(c.get("ativo")) or c.get("so_dia") == dia.isoformat()
+
+
+def pre_alvos(ac) -> list[dict]:
+    """Nome com número (JERI 01) = só aquele aparelho; sem número (BAR) = todos daquele setor."""
+    import re
+    out = []
+    for item in pre_cfg()["aparelhos"]:
+        alvo = B.normalizar(item).upper().strip()
+        for u in ac["unidades"]:
+            n = B.normalizar(u["nome"]).upper().strip()
+            ok = (n == alvo) if re.search(r"\d", alvo) else _bate(u["nome"], item)
+            if ok and u not in out:
+                out.append(u)
+    return out
+
+
+def _rotulo_pre() -> str:
+    c = pre_cfg()
+    if c.get("ativo"):
+        return f"🏠 Abertura de casa {c['inicio']}–{c['fim']}: todo dia ✅"
+    if c.get("so_dia"):
+        return f"🏠 Abertura de casa {c['inicio']}–{c['fim']}: só {date.fromisoformat(c['so_dia']):%d/%m}"
+    return f"🏠 Abertura de casa ({c['inicio']}–{c['fim']})"
+
+
+def tela_pre(ac):
+    c = pre_cfg()
+    alvos_ = pre_alvos(ac)
+    if c.get("ativo"):
+        st = "✅ <b>Ligado todo dia</b>"
+    elif c.get("so_dia"):
+        st = f"✅ <b>Programado só para {date.fromisoformat(c['so_dia']):%d/%m}</b>"
+    else:
+        st = "⚪ <b>Desligado</b>"
+    L = [f"🏠 <b>Abertura de casa</b> ({c['inicio']} às {c['fim']}, {AI._num(c['temp'])})", "",
+         f"Às <b>{c['inicio']}</b> o robô liga só estes aparelhos em <b>{AI._num(c['temp'])}</b> (mesmo no período "
+         f"desligado da manhã), para a equipe trabalhar sem calor e ajudar a secar o chão. Às <b>{c['fim']}</b> "
+         "desliga de novo e eles voltam a ligar no horário já programado:",
+         ", ".join(f"{_ico(u)} {B.esc(u['nome'])}" for u in alvos_) or "(nenhum aparelho encontrado)",
+         "", f"Situação: {st}"]
+    if c.get("por"):
+        L.append(f"<i>Última mudança: {B.esc(c['por'])}</i>")
+    un = _pre_dia_unico()
+    kb = [[Bt("✅ Ligar todo dia", callback_data="ac|pr|on")] if not c.get("ativo") else
+          [Bt("⛔ Desligar (não fazer mais)", callback_data="ac|pr|off")]]
+    if not c.get("ativo"):
+        kb.append([Bt(f"▶️ Só {'hoje' if un == _agora().date() else 'amanhã'} ({un:%d/%m})", callback_data="ac|pr|um")])
+        if c.get("so_dia"):
+            kb.append([Bt("⛔ Cancelar", callback_data="ac|pr|off")])
+    kb.append([Bt("⬅️ Voltar", callback_data="ac|menu")])
+    return "\n".join(L), Kb(kb)
+
+
+async def pre_tick(bot, ac, est):
+    hj = _agora()
+    if not pre_vale(hj.date()):
+        return
+    c = pre_cfg()
+    ini, fim = _pre_hm(c["inicio"]), _pre_hm(c["fim"])
+    st = est.get("pre") or {}
+    if st.get("dia") != hj.date().isoformat():
+        st = {"dia": hj.date().isoformat()}
+    alvos_ = pre_alvos(ac)
+    chat, top = destino()
+    if ini <= hj < fim - timedelta(minutes=5) and not st.get("ligou"):
+        st["ligou"] = True
+        est["pre"] = st
+        ids = {str(u["id"]) for u in alvos_}  # o período desligado da manhã não derruba eles
+        for v in (est.get("bloq") or {}).values():
+            if v.get("inicio_feito") and not v.get("fim_feito"):
+                v["libera"] = sorted(set(v.get("libera") or []) | ids)
+        lst = [u for u in alvos_ if not u.get("ligado")]
+        texto = (f"🏠 <b>Abertura de casa</b> ({c['inicio']}–{c['fim']}): ligando em {AI._num(c['temp'])} "
+                 + (", ".join(B.esc(u["nome"]) for u in lst) if lst else "(já estavam ligados; só ajusto a temperatura)")
+                 + f". Às {c['fim']} desligo de novo.")
+        m = await avisar(bot, texto)
+        if lst:
+            await pedir(bot, True, lst, "pre", chat, m.message_id if m else None, texto, editar=False)
+        if alvos_:  # depois de ligar (o notebook faz os pedidos na ordem), ajusta a temperatura
+            await pedir(bot, True, alvos_, "pre", chat, None, f"🏠 Abertura de casa: ajuste de {AI._num(c['temp'])}",
+                        editar=False, temp=float(c["temp"]), acompanhar=False)
+    elif hj >= fim and st.get("ligou") and not st.get("desligou"):
+        st["desligou"] = True
+        est["pre"] = st
+        if hj > fim + timedelta(minutes=60):
+            return  # robô ficou parado: o período desligado/horários cuidam
+        for v in (est.get("bloq") or {}).values():  # mantém o estado em memória igual ao gravado
+            v["libera"] = [i for i in (v.get("libera") or []) if i not in {str(u["id"]) for u in alvos_}]
+        lst = [u for u in alvos_ if u.get("ligado")]
+        if lst:
+            texto = (f"🏠 <b>Abertura de casa</b>: fim às {c['fim']}, desligando "
+                     + ", ".join(B.esc(u["nome"]) for u in lst) + ". Voltam no horário programado.")
+            m = await avisar(bot, texto)
+            await pedir(bot, False, lst, "pre", chat, m.message_id if m else None, texto, editar=False)
+    est["pre"] = st
+    if c.get("so_dia") and c["so_dia"] < hj.date().isoformat():
+        c["so_dia"] = None
+        B.gravar(_arq("ac_pre.json"), c)
+
+
 # ------------------------------------------------------------------ bloqueios (períodos em que o ar fica desligado)
 BLOQ_PADRAO = [  # pedido do Pedro (08/12): salões, recepção, bar e WC
     {"id": "manha", "inicio": "07:00", "fim": "11:00", "filtro": "JERI CANOA RECEPÇÃO BAR WC", "religar": False},
@@ -2187,7 +2335,7 @@ async def cmd_ac_auto(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # 13/12 (pedido do Pedro): quem ligou/desligou, tempo de uso de cada aparelho, média do ambiente dos salões
 # e um resumo no fim do dia (23:50), com a planilha detalhada.
 REL_HORA = "23:50"
-ORIGEM_NOME = {"auto": "Automático 23°", "horario": "Horários", "bloqueio": "Períodos desligados",
+ORIGEM_NOME = {"pre": "Abertura de casa", "auto": "Automático 23°", "horario": "Horários", "bloqueio": "Períodos desligados",
                "teste": "Teste de equipamentos", "turbo": "Turbo (salão todo)", "eco": "Modo econômico", "telegram": "Pessoas pelo Telegram",
                "manual": "Na central / controle remoto"}
 
