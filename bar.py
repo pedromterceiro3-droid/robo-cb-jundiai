@@ -11,6 +11,7 @@ Tudo vem do config.toml (bloco [bar]):
 from __future__ import annotations
 
 import calendar
+import re
 from datetime import date, datetime, time, timedelta
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -364,6 +365,11 @@ async def tick(context):
     ultima = d.get("ultimo_tick")
     desde = datetime.fromisoformat(ultima) if ultima else agora - timedelta(minutes=10)
     desde = max(desde, agora - timedelta(hours=6))  # rodada muito atrasada não despeja tudo
+    try:  # 20/12: fotos que o Gemini não conseguiu ler na hora
+        await processar_fila_leitura(bot)
+    except Exception:
+        B.log.info("Bar: fila de leitura falhou", exc_info=True)
+    d = dados()
     g = B.CFG.get("gestor_chat_id")
     fila = {}
     privado = []
@@ -761,9 +767,14 @@ async def on_mensagem(update: Update, context) -> bool:
         return True
     # complemento obrigatório escrito depois (ex.: "1l chopp Brahma" no desperdício): junta ao registro do dia
     texto0 = (msg.text or msg.caption or "").strip()
+    lidos_txt = []
+    if texto0 and not msg.photo and chave in (cfg().get("ler_itens_topicos") or ["desperdicio", "contagens", "producao"]):
+        lidos_txt = itens_do_texto(texto0)  # 20/12: "3,5l chopp Brahma" escrito também vai para a planilha
     if not vale_como_evidencia(msg):
         if texto0:
             await complemento(context.bot, msg, cands, texto0)
+        if lidos_txt:
+            await _anotar_itens(context.bot, _meta(msg, chave, cands, texto0), lidos_txt, origem="texto")
         return True
     if msg.photo and chave in (cfg().get("ler_itens_topicos") or ["desperdicio", "contagens", "producao"]) \
             and B.VISAO.disponivel() and cfg().get("ler_foto", True):
@@ -897,35 +908,125 @@ async def botao_duvida_data(update: Update, context):
         pass
 
 
-async def _ler_itens_foto(bot, msg, chave, cands, texto):
-    """19/12: desperdício/contagens/produção – anota item e quantidade lidos na foto (vão para a /bar_planilha)."""
-    try:
-        f = await bot.get_file(msg.photo[-1].file_id)
-        nome_rot = " / ".join(r["nome"] for r in cands)
+_SEM_LEITURA = None
+
+
+def _sem():
+    global _SEM_LEITURA
+    import asyncio
+    if _SEM_LEITURA is None:
+        _SEM_LEITURA = asyncio.Semaphore(1)
+    return _SEM_LEITURA
+
+
+async def _ler_file(bot, file_id, nome_rot, texto):
+    """Uma leitura por vez, com folga entre elas (o Gemini grátis aceita poucas por minuto)."""
+    import asyncio
+    async with _sem():
+        f = await bot.get_file(file_id)
         itens = await B.VISAO.ler_itens(bytes(await f.download_as_bytearray()), nome_rot, texto)
-        if not itens:
-            return
-        quando = msg.date.astimezone(B.FUSO) if msg.date else datetime.now(B.FUSO)
-        d = dados()
-        d.setdefault("itens_lidos", []).append({
-            "em": quando.isoformat(timespec="minutes"), "topico": chave,
-            "quem": msg.from_user.full_name if msg.from_user else "?", "link": link_msg(msg),
-            "texto": (texto or "")[:200], "itens": itens})
-        corte = (quando - timedelta(days=120)).isoformat()
-        d["itens_lidos"] = [x for x in d["itens_lidos"] if x["em"] >= corte]
-        gravar(d)
-        fmt = lambda q: (f"{q:.3f}".rstrip("0").rstrip(".")).replace(".", ",")
-        L = ["🤖 <b>Anotei da foto</b>:"] + [f"• {B.esc(x['item'])}: <b>{fmt(x['quantidade'])}</b> {B.esc(x['unidade'])}"
-                                            + (f" · validade {B.esc(x['validade'])}" if x.get("validade") else "")
-                                            for x in itens[:15]]
-        if len(itens) > 15:
-            L.append(f"• … e mais {len(itens) - 15}")
-        L.append("<i>Vai para a planilha do bar (/bar_planilha). Se algo estiver errado, avise o gestor.</i>")
-        await B.enviar(bot, msg.chat.id, "\n".join(L),
-                       message_thread_id=msg.message_thread_id if msg.is_topic_message else None,
-                       reply_to_message_id=msg.message_id)
+        await asyncio.sleep(int(cfg().get("folga_leitura_seg", 7)))
+        return itens
+
+
+async def _anotar_itens(bot, meta: dict, itens: list[dict], origem: str = "foto"):
+    d = dados()
+    d.setdefault("itens_lidos", []).append({
+        "em": meta["em"], "topico": meta["chave"], "quem": meta["quem"], "link": meta["link"],
+        "texto": (meta.get("texto") or "")[:200], "itens": itens, "origem": origem})
+    corte = (datetime.fromisoformat(meta["em"]) - timedelta(days=120)).isoformat()
+    d["itens_lidos"] = [x for x in d["itens_lidos"] if x["em"] >= corte]
+    gravar(d)
+    fmt = lambda q: (f"{q:.3f}".rstrip("0").rstrip(".")).replace(".", ",")
+    tit = "🤖 <b>Anotei da foto</b>:" if origem == "foto" else "🤖 <b>Anotei</b>:"
+    L = [tit] + [f"• {B.esc(x['item'])}: <b>{fmt(x['quantidade'])}</b> {B.esc(x['unidade'])}"
+                 + (f" · validade {B.esc(x['validade'])}" if x.get("validade") else "") for x in itens[:15]]
+    if len(itens) > 15:
+        L.append(f"• … e mais {len(itens) - 15}")
+    L.append("<i>Vai para a planilha do bar (/bar_planilha). Se algo estiver errado, avise o gestor.</i>")
+    await B.enviar(bot, meta["chat"], "\n".join(L), message_thread_id=meta.get("thread") or None,
+                   reply_to_message_id=meta["mid"])
+
+
+def _meta(msg, chave, cands, texto) -> dict:
+    quando = msg.date.astimezone(B.FUSO) if msg.date else datetime.now(B.FUSO)
+    return {"chat": msg.chat.id, "thread": msg.message_thread_id if msg.is_topic_message else None,
+            "mid": msg.message_id, "chave": chave, "nomes": " / ".join(r["nome"] for r in cands),
+            "texto": (texto or "")[:200], "quem": msg.from_user.full_name if msg.from_user else "?",
+            "link": link_msg(msg), "em": quando.isoformat(timespec="minutes")}
+
+
+async def _ler_itens_foto(bot, msg, chave, cands, texto):
+    """19/12: desperdício/contagens/produção – anota item e quantidade lidos na foto (vão para a /bar_planilha).
+    20/12: se o Gemini estiver ocupado/no limite, a foto entra numa fila e é lida depois (não se perde)."""
+    meta = _meta(msg, chave, cands, texto)
+    meta["file_id"] = msg.photo[-1].file_id
+    try:
+        itens = await _ler_file(bot, meta["file_id"], meta["nomes"], texto)
     except Exception:
         B.log.info("Bar: leitura de itens da foto falhou", exc_info=True)
+        itens = None
+    if itens is None:
+        d = dados()
+        d.setdefault("fila_leitura", []).append({**meta, "tentativas": 1})
+        gravar(d)
+        return
+    if itens:
+        await _anotar_itens(bot, meta, itens)
+
+
+async def processar_fila_leitura(bot, maximo: int = 4):
+    """Chamado pelo tick do bar (a cada ~5 min): lê as fotos que ficaram para depois."""
+    d = dados()
+    fila = d.get("fila_leitura") or []
+    if not fila or not B.VISAO.disponivel():
+        return
+    agora = datetime.now(B.FUSO)
+    resto, feitos = [], 0
+    for item in fila:
+        velha = agora - datetime.fromisoformat(item["em"]) > timedelta(hours=12)
+        if velha or item.get("tentativas", 0) >= 8:
+            B.log.info("Bar: desisti de ler a foto %s", item.get("link"))
+            continue
+        if feitos >= maximo:
+            resto.append(item)
+            continue
+        feitos += 1
+        try:
+            itens = await _ler_file(bot, item["file_id"], item["nomes"], item.get("texto", ""))
+        except Exception:
+            itens = None
+        if itens is None:
+            item["tentativas"] = item.get("tentativas", 0) + 1
+            resto.append(item)
+            continue
+        if itens:
+            try:
+                await _anotar_itens(bot, item, itens)
+            except Exception:
+                B.log.info("Bar: anotar da fila falhou", exc_info=True)
+    d = dados()
+    d["fila_leitura"] = resto
+    gravar(d)
+
+
+_RX_ITEM = re.compile(r"^\s*(\d+(?:[.,]\d+)?)\s*(kg|g|gr|ml|l|lt|litros?|un|und|unid|unidades?|garrafas?|latas?|"
+                      r"doses?|pct|pacotes?|cx|caixas?)?\.?\s+(?:de\s+)?([^\d\s].{1,60}?)\s*$", re.I)
+
+
+def itens_do_texto(texto: str) -> list[dict]:
+    """20/12: "3,5l chopp Brahma" / "7 tônica drinks" → itens (sem Gemini)."""
+    out = []
+    for linha in re.split(r"[\n;]+", texto or ""):
+        m = _RX_ITEM.match(linha)
+        if not m:
+            continue
+        un = (m.group(2) or "un").lower()
+        un = {"gr": "g", "lt": "l", "litro": "l", "litros": "l", "und": "un", "unid": "un", "unidade": "un",
+              "unidades": "un"}.get(un, un)
+        out.append({"item": m.group(3).strip(), "quantidade": float(m.group(1).replace(",", ".")),
+                    "unidade": un, "validade": None})
+    return out
 
 
 def planilha_itens(regs: list[dict]) -> bytes:

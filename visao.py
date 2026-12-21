@@ -360,7 +360,7 @@ async def ler_itens(foto: bytes, rotina: str, texto: str = "") -> list[dict] | N
         if nome:
             out.append({"item": nome, "quantidade": q, "unidade": str(x.get("unidade") or "")[:12],
                         "validade": str(x.get("validade") or "")[:10] or None})
-    return out or None
+    return out  # [] = o Gemini leu e não achou itens; None (acima) = o Gemini não respondeu
 
 
 
