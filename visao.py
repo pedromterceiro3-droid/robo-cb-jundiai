@@ -5,6 +5,7 @@ Sem chave, ou se o Gemini falhar, tudo devolve None e o robô segue como antes (
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -116,12 +117,19 @@ async def perguntar_partes(partes: list, mime: str = "image/jpeg", timeout: floa
     modelos = _MODELO_OK + [m for m in MODELOS if m not in _MODELO_OK]
     async with httpx.AsyncClient(timeout=timeout) as cli:
         for mod in modelos:
-            try:
-                r = await cli.post(API.format(m=mod), json=corpo, headers={"x-goog-api-key": chave})
-            except Exception as e:
-                log.info("Gemini: sem conexão (%s)", str(e)[:80])
-                await _contar("erro", tag=tag)
-                return None
+            r = None
+            for tentativa in range(3):  # 20/12: 500/503 = Google sobrecarregado: espera e tenta de novo
+                try:
+                    r = await cli.post(API.format(m=mod), json=corpo, headers={"x-goog-api-key": chave})
+                except Exception as e:
+                    log.info("Gemini: sem conexão (%s)", str(e)[:80])
+                    r = None
+                if r is not None and r.status_code not in (500, 502, 503, 504):
+                    break
+                log.info("Gemini: %s ocupado (%s); nova tentativa", mod, r.status_code if r is not None else "rede")
+                await asyncio.sleep(4 + 6 * tentativa)
+            if r is None or r.status_code in (500, 502, 503, 504):
+                continue  # este modelo está fora do ar agora: tenta o próximo da lista
             if r.status_code == 404:
                 continue  # modelo não existe mais: tenta o próximo
             if r.status_code == 429:
@@ -147,6 +155,8 @@ async def perguntar_partes(partes: list, mime: str = "image/jpeg", timeout: floa
                 return _json_da_resposta(" ".join(p.get("text", "") for p in partes))
             except Exception:
                 return None
+    log.info("Gemini: nenhum modelo respondeu agora")
+    await _contar("erro", tag=tag)
     return None
 
 
