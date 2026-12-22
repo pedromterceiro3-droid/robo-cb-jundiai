@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import io
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -167,7 +168,7 @@ def kb_menu():
                [Bt("🏷️ Por área", callback_data="ac|a"), Bt("🔎 Quem está ligado", callback_data="ac|cfn")],
                [Bt("⏰ Horários", callback_data="ac|h"), Bt("📷 Ver imagem", callback_data="ac|img")],
                [Bt("🔓 Ligar fora do horário programado", callback_data="ac|lf")],
-               [Bt("🧪 Testar equipamentos", callback_data="ac|tt"), Bt("🤖 Automático 23°", callback_data="ac|au|v")],
+               [Bt("🧪 Testar equipamentos", callback_data="ac|tt"), Bt(f"🤖 Automático {AI._num(auto_cfg()['alvo'])}", callback_data="ac|au|v")],
                [Bt("🚀 Turbo 19°", callback_data="ac|tb"), Bt("🌿 Econômico 23,5°", callback_data="ac|ec")],
                [Bt(_rotulo_pre(), callback_data="ac|pr|v")],
                [_botao_livre()],
@@ -180,7 +181,7 @@ def kb_principal():
                [Bt("🏷️ Por área", callback_data="ac|a"), Bt("⏰ Horários", callback_data="ac|h")],
                [Bt("🔎 Quem está ligado", callback_data="ac|cfn"), Bt("🔄 Atualizar", callback_data="ac|r")],
                [Bt("🔓 Ligar fora do horário programado", callback_data="ac|lf")],
-               [Bt("🧪 Testar equipamentos", callback_data="ac|tt"), Bt("🤖 Automático 23°", callback_data="ac|au|v")],
+               [Bt("🧪 Testar equipamentos", callback_data="ac|tt"), Bt(f"🤖 Automático {AI._num(auto_cfg()['alvo'])}", callback_data="ac|au|v")],
                [Bt("🚀 Turbo 19°", callback_data="ac|tb"), Bt("🌿 Econômico 23,5°", callback_data="ac|ec")],
                [Bt(_rotulo_pre(), callback_data="ac|pr|v")],
                [_botao_livre()]])
@@ -364,8 +365,28 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         txt = await mudar_livre(context.bot, quer, nome, q.from_user.id)
         await tela(txt, kb_principal())
         return
-    if acao == "au":  # controle automático 23°
+    if acao == "au":  # controle automático (alvo 22° desde 21/12)
         op = partes[2]
+        if op == "tp":
+            await q.answer()
+            await tela(texto_temperaturas(ac), Kb([[Bt("🔄 Atualizar", callback_data="ac|au|tp"),
+                                                    Bt("⬅️ Voltar", callback_data="ac|au|v")]]))
+            return
+        if op in ("t21", "t22", "t23"):
+            if not pode_mandar(q.from_user.id):
+                await q.answer("Só o gestor muda o alvo do automático.", show_alert=True)
+                return
+            c = B.ler(_arq("ac_auto.json"), {})
+            c["alvo"] = float(op[1:])
+            B.gravar(_arq("ac_auto.json"), c)
+            est = B.ler(_arq("ac_estado.json"), {})
+            _auto_log(est.setdefault("auto", {}), f"alvo → {AI._num(c['alvo'])} por "
+                      + (getattr(q.from_user, "first_name", "") or ""))
+            B.gravar(_arq("ac_estado.json"), est)
+            await q.answer(f"Alvo {AI._num(c['alvo'])} ✅ (os aparelhos ajustam em até 5 min)")
+            txt, kb = texto_auto(ac, B.ler(_arq("ac_estado.json"), {}))
+            await tela(txt, kb)
+            return
         if op in ("p1", "p3", "ph", "r", "on", "off"):
             if not pode_mandar(q.from_user.id) and op in ("on", "off"):
                 await q.answer("Só o gestor liga/desliga o automático.", show_alert=True)
@@ -2159,8 +2180,12 @@ async def cmd_configurar_gerencia(update: Update, context: ContextTypes.DEFAULT_
 ECO_TEMP = 23.5  # 17/12: modo econômico (todos ligados, ajuste 23,5°)
 TURBO_TEMP = 19.0  # 17/12: turbo (todos ligados, ajuste 19°)
 AUTO_AREAS = ["Salão Jeri", "Salão Canoa", "Eventos", "Recepção", "Bar"]
-AUTO_PADRAO = {"ligado": True, "alvo": 23.0, "banda": 0.5, "min_ciclo": 15, "passo_min": 10,
-               "abre": "11:00", "folga_manual_min": 60}
+# 21/12: clientes reclamando de calor → alvo 22° (antes 23°). Decide pela MÉDIA do ambiente de todos os
+# aparelhos do salão; todos entram no rodízio (desliga o que está ligado há mais tempo, religa o que está
+# desligado há mais tempo e, com a média na faixa, troca um pelo outro a cada 30 min); nunca menos de 50% ligados.
+AUTO_PADRAO = {"ligado": True, "alvo": 22.0, "banda": 0.5, "min_ciclo": 15, "passo_min": 10,
+               "abre": "11:00", "folga_manual_min": 60, "min_ligados": 0.5, "troca_min": 30}
+AUTO_ALVOS = [21.0, 22.0, 23.0]
 
 
 def auto_cfg() -> dict:
@@ -2260,24 +2285,58 @@ async def auto_tick(bot, ac, est):
         def tempo_estado(u):
             return agora - vis.get(str(u["id"]), [None, agora])[1]
         livres = [u for u in us if str(u["id"]) not in manual and str(u.get("erro", "0")) in ("0", "")]
-        if media <= alvo - banda:
-            lig = [u for u in livres if u.get("ligado") and tempo_estado(u) >= c["min_ciclo"] * 60]
-            if lig and sum(1 for u in us if u.get("ligado")) > 1:
-                x = min(lig, key=lambda u: (u.get("temp") if u.get("temp") is not None else 99))
-                await pedir(bot, False, [x], "auto:rodizio", chat, None, "", False, acompanhar=False)
-                off_robo[str(x["id"])] = agora
-                ult[area] = agora
-                _auto_log(a, f"{area}: média {AI._num(media)} → desliguei {x['nome']}")
-        elif media >= alvo + banda:
-            des = [u for u in livres if not u.get("ligado") and str(u["id"]) in off_robo
-                   and tempo_estado(u) >= c["min_ciclo"] * 60]
-            if des:
-                x = min(des, key=lambda u: off_robo[str(u["id"])])
+        on_ = sum(1 for u in us if u.get("ligado"))
+        minimo = max(1, math.ceil(len(us) * float(c.get("min_ligados", 0.5))))
+        lig = [u for u in livres if u.get("ligado") and tempo_estado(u) >= c["min_ciclo"] * 60]
+        des = [u for u in livres if not u.get("ligado") and str(u["id"]) in off_robo
+               and tempo_estado(u) >= c["min_ciclo"] * 60]
+        if media <= alvo - banda and on_ - 1 >= minimo and lig:
+            x = max(lig, key=tempo_estado)  # o que está ligado há mais tempo descansa
+            await pedir(bot, False, [x], "auto:rodizio", chat, None, "", False, acompanhar=False)
+            off_robo[str(x["id"])] = agora
+            ult[area] = agora
+            _auto_log(a, f"{area}: média {AI._num(media)} → desliguei {x['nome']}")
+        elif (media >= alvo + banda or on_ < minimo) and des:
+            x = max(des, key=tempo_estado)  # o que está desligado há mais tempo volta
+            a.setdefault("ligando", {})[str(x["id"])] = True
+            await pedir(bot, True, [x], "auto:rodizio", chat, None, "", False, acompanhar=False)
+            off_robo.pop(str(x["id"]), None)
+            ult[area] = agora
+            _auto_log(a, f"{area}: média {AI._num(media)} → religuei {x['nome']}")
+        elif des and lig and alvo - banda < media < alvo + banda:
+            # média na faixa: troca (religa o que descansou mais, desliga o que trabalhou mais) para todos girarem
+            x = max(des, key=tempo_estado)
+            y = max(lig, key=tempo_estado)
+            if tempo_estado(x) >= float(c.get("troca_min", 30)) * 60 and tempo_estado(y) >= float(c.get("troca_min", 30)) * 60:
                 a.setdefault("ligando", {})[str(x["id"])] = True
                 await pedir(bot, True, [x], "auto:rodizio", chat, None, "", False, acompanhar=False)
                 off_robo.pop(str(x["id"]), None)
+                await pedir(bot, False, [y], "auto:rodizio", chat, None, "", False, acompanhar=False)
+                off_robo[str(y["id"])] = agora
                 ult[area] = agora
-                _auto_log(a, f"{area}: média {AI._num(media)} → religuei {x['nome']}")
+                _auto_log(a, f"{area}: média {AI._num(media)} → troca: liguei {x['nome']}, desliguei {y['nome']}")
+
+
+def texto_temperaturas(ac) -> str:
+    """21/12: ambiente lido por cada aparelho do salão (o sensor fica no próprio aparelho, perto do teto)."""
+    c = auto_cfg()
+    alvo = float(c["alvo"])
+    L = [f"🌡️ <b>Temperatura de cada aparelho</b> (alvo {AI._num(alvo)})",
+         "<i>🟢 ligado · ⚪ desligado · 🔥 2° ou mais acima do alvo · (ajuste)</i>", ""]
+    for area in AUTO_AREAS + [a for a in AI.ORDEM if a not in AUTO_AREAS]:
+        us = [u for u in _ordem_unidades(ac) if AI.area(u["nome"]) == area]
+        if not us:
+            continue
+        temps = [u["temp"] for u in us if u.get("temp") is not None]
+        media = f" · média {AI._num(sum(temps) / len(temps))}" if temps else ""
+        L.append(f"<b>{B.esc(area)}</b>{media}")
+        for u in sorted(us, key=lambda x: -(x.get("temp") if x.get("temp") is not None else -99)):
+            t = u.get("temp")
+            fogo = " 🔥" if t is not None and t >= alvo + 2 else ""
+            aj = f" ({AI._num(u['alvo'])})" if u.get("alvo") is not None and u.get("ligado") else ""
+            L.append(f"{_ico(u)} {B.esc(u['nome'])}: <b>{AI._num(t) if t is not None else '—'}</b>{aj}{fogo}")
+        L.append("")
+    return "\n".join(L).rstrip()
 
 
 def texto_auto(ac, est) -> tuple[str, Kb]:
@@ -2294,8 +2353,11 @@ def texto_auto(ac, est) -> tuple[str, Kb]:
     else:
         st = "✅ funcionando"
     L = [f"<b>🤖 Controle automático {AI._num(c['alvo'])}</b> – {st}",
-         f"Ajuste travado em {AI._num(c['alvo'])}; rodízio entre {AI._num(c['alvo'] - c['banda'])} e "
-         f"{AI._num(c['alvo'] + c['banda'])} de ambiente.", ""]
+         f"Ajuste travado em {AI._num(c['alvo'])}. Pela <b>média do ambiente de todos os aparelhos</b> de cada salão: "
+         f"com {AI._num(c['alvo'] - c['banda'])} ou menos desliga 1 (o que está ligado há mais tempo); com "
+         f"{AI._num(c['alvo'] + c['banda'])} ou mais religa 1 (o que descansou mais); na faixa, troca um pelo outro a "
+         f"cada {int(c.get('troca_min', 30))} min para todos girarem. Nunca menos de "
+         f"{int(float(c.get('min_ligados', 0.5)) * 100)}% ligados por salão.", ""]
     ativos = bloqueios_ativos()
     for area in AUTO_AREAS:
         us = [u for u in ac["unidades"] if AI.area(u["nome"]) == area]
@@ -2314,6 +2376,9 @@ def texto_auto(ac, est) -> tuple[str, Kb]:
     else:
         kb = [[Bt("🔓 Livre por 1 h", callback_data="ac|au|p1"), Bt("🔓 Livre por 3 h", callback_data="ac|au|p3")],
               [Bt("🔓 Livre até fechar hoje", callback_data="ac|au|ph")]]
+    kb.append([Bt(("✅ " if abs(float(c["alvo"]) - t) < 0.1 else "") + f"Alvo {AI._num(t)}", callback_data=f"ac|au|t{int(t)}")
+               for t in AUTO_ALVOS])
+    kb.append([Bt("🌡️ Temperatura de cada aparelho", callback_data="ac|au|tp")])
     kb.append([Bt("⛔ Desligar o automático (de vez)" if c.get("ligado") else "✅ Ligar o automático",
                   callback_data="ac|au|" + ("off" if c.get("ligado") else "on"))])
     kb.append([Bt("🔄 Atualizar", callback_data="ac|au|v"), Bt("☰ Menu do ar", callback_data="ac|menu")])
@@ -2335,7 +2400,7 @@ async def cmd_ac_auto(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # 13/12 (pedido do Pedro): quem ligou/desligou, tempo de uso de cada aparelho, média do ambiente dos salões
 # e um resumo no fim do dia (23:50), com a planilha detalhada.
 REL_HORA = "23:50"
-ORIGEM_NOME = {"pre": "Abertura de casa", "auto": "Automático 23°", "horario": "Horários", "bloqueio": "Períodos desligados",
+ORIGEM_NOME = {"pre": "Abertura de casa", "auto": "Automático", "horario": "Horários", "bloqueio": "Períodos desligados",
                "teste": "Teste de equipamentos", "turbo": "Turbo (salão todo)", "eco": "Modo econômico", "telegram": "Pessoas pelo Telegram",
                "manual": "Na central / controle remoto"}
 

@@ -69,6 +69,13 @@ def _pedidos_via_git() -> list[dict]:
     if not (pasta / "HEAD").exists():
         pasta.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "init", "-q", "--bare", str(pasta)], check=True, capture_output=True)
+    import time as _t
+    for trava in list(pasta.glob("*.lock")) + list(pasta.glob("refs/**/*.lock")):  # 21/12: trava velha de um
+        try:                                                                      # processo interrompido
+            if _t.time() - trava.stat().st_mtime > 180:
+                trava.unlink()
+        except Exception:
+            pass
     url = _url_git(tok)
     r = subprocess.run(["git", "-C", str(pasta), "fetch", "-q", "--depth", "1", url, RAMO_PED],
                        capture_output=True, timeout=60)

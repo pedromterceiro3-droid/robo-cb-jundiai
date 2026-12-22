@@ -5725,12 +5725,71 @@ def texto_reservas(reservas, dia: date, titulo: str, realizado: bool, com_titulo
             hora = f"{h[0]:02d}:{h[1]:02d}" if h else "--:--"
             et = _etiqueta(_status_reserva(o), realizado)
             L.append(f"{hora} – {esc(_nome_completo(o))} – {plural(_pessoas(o), 'pessoa')}"
-                     + (f" <i>({et})</i>" if et else ""))
+                     + (f" <i>({et})</i>" if et else "") + (" 📝" if obs_reserva(o) else ""))
         if len(lista) > 60:
             L.append(f"… e mais {len(lista) - 60}")
     if canceladas:
         L += ["", f"Canceladas: {len(canceladas)} ({plural(sum(_pessoas(o) for o in canceladas), 'pessoa')})"]
     return L
+
+
+_RX_OBS = re.compile(r"(note|obs|coment|comment|request|remark|special|descri|message|mensag|preferen|ocasi|occasion)", re.I)
+_RX_OBS_FORA = re.compile(r"(status|venue|id$|_id|url|link|phone|mail|cpf|doc|token|type$|origin|source|channel)", re.I)
+_OBS_LOGADO = []
+
+
+def obs_reserva(o) -> str:
+    """21/12: observações da reserva (pedidos do cliente, aniversário, cadeirinha…). Procura pelos nomes
+    dos campos (note/notes/observation/comments/specialRequests…), pois a Tagme não documenta o formato."""
+    achados = []
+
+    def andar(d, prof=0, chave=""):
+        if prof > 3:
+            return
+        if isinstance(d, dict):
+            for k, v in d.items():
+                if _RX_OBS_FORA.search(str(k)):
+                    continue
+                if isinstance(v, str) and _RX_OBS.search(str(k)) and v.strip() and len(v.strip()) > 1:
+                    achados.append((k, " ".join(v.split())))
+                elif isinstance(v, list) and _RX_OBS.search(str(k)):
+                    for x in v:
+                        if isinstance(x, str) and x.strip():
+                            achados.append((k, x.strip()))
+                        elif isinstance(x, dict):
+                            t = x.get("name") or x.get("label") or x.get("text") or x.get("description")
+                            if isinstance(t, str) and t.strip():
+                                achados.append((k, t.strip()))
+                elif isinstance(v, (dict, list)):
+                    andar(v, prof + 1, k)
+        elif isinstance(d, list):
+            for x in d[:10]:
+                andar(x, prof + 1, chave)
+    andar(o)
+    if achados and not _OBS_LOGADO:
+        _OBS_LOGADO.append(1)
+        log.info("Tagme: observações nos campos %s", sorted({k for k, _ in achados}))
+    vistos = []
+    for _, t in achados:
+        if t not in vistos:
+            vistos.append(t)
+    return " · ".join(vistos)[:400]
+
+
+def texto_obs(reservas, dia: date) -> str:
+    ativas = [o for o in reservas if _cat_reserva(_status_reserva(o)) != "canceladas"]
+    com = [(o, obs_reserva(o)) for o in ativas]
+    com = [(o, ob) for o, ob in com if ob]
+    L = [f"📝 <b>Observações das reservas – {dia:%d/%m}</b>"]
+    if not com:
+        L.append("Nenhuma reserva com observação." if ativas else "Nenhuma reserva.")
+        return "\n".join(L)
+    L.append(f"{plural(len(com), 'reserva')} com observação (de {len(ativas)}):")
+    for o, ob in sorted(com, key=lambda x: _hora_local(x[0]) or (99, 0)):
+        h = _hora_local(o)
+        hora = f"{h[0]:02d}:{h[1]:02d}" if h else "--:--"
+        L += ["", f"<b>{hora} – {esc(_nome_completo(o))}</b> – {plural(_pessoas(o), 'pessoa')}", f"📝 {esc(ob)}"]
+    return "\n".join(L)
 
 
 def titulo_dia(titulo: str) -> str:
@@ -5740,11 +5799,15 @@ def titulo_dia(titulo: str) -> str:
 def botoes_tagme(modo: str = "amanha") -> InlineKeyboardMarkup:
     if modo == "hoje":
         return InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Atualizar hoje", callback_data="tg|hoje"),
-                                      InlineKeyboardButton("🕒 Fila agora", callback_data="tg|agora")]])
+                                      InlineKeyboardButton("🕒 Fila agora", callback_data="tg|agora")],
+                                     [InlineKeyboardButton("📝 Observações de hoje", callback_data="tg|obs|hoje")]])
     if modo == "amanha":
-        return InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Atualizar amanhã", callback_data="tg|amanha")]])
+        return InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Atualizar amanhã", callback_data="tg|amanha")],
+                                     [InlineKeyboardButton("📝 Observações de amanhã", callback_data="tg|obs|amanha")]])
     return InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Reservas de amanhã", callback_data="tg|amanha"),
-                                  InlineKeyboardButton("🕒 Hoje e fila agora", callback_data="tg|agora")]])
+                                  InlineKeyboardButton("🕒 Hoje e fila agora", callback_data="tg|agora")],
+                                 [InlineKeyboardButton("📝 Observações de hoje", callback_data="tg|obs|hoje"),
+                                  InlineKeyboardButton("📝 De amanhã", callback_data="tg|obs|amanha")]])
 
 
 def texto_fila(itens) -> list[str]:
@@ -5829,6 +5892,18 @@ async def botao_tagme(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer("A Tagme não está configurada.")
         return
     await q.answer("Consultando a Tagme…")
+    if modo.startswith("obs|"):  # 21/12: observações das reservas (mensagem nova, a lista continua lá)
+        qual = modo.split("|", 1)[1]
+        dia = hoje() + timedelta(days=1) if qual == "amanha" else hoje()
+        try:
+            r = await asyncio.wait_for(asyncio.to_thread(TG.reservas, dia), 120)
+            texto = texto_obs(r, dia)
+        except Exception as e:
+            texto = f"⚠️ Não consegui ler as reservas agora: {esc(str(e)[:150])}"
+        voltar = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Voltar às reservas", callback_data=f"tg|{qual}")]])
+        await enviar(context.bot, q.message.chat.id, texto, reply_markup=voltar,
+                     message_thread_id=q.message.message_thread_id if q.message.is_topic_message else None)
+        return
     try:
         texto = await montar_tagme(modo)
     except Exception as e:
