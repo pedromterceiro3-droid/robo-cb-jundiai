@@ -5730,7 +5730,23 @@ def texto_reservas(reservas, dia: date, titulo: str, realizado: bool, com_titulo
             L.append(f"… e mais {len(lista) - 60}")
     if canceladas:
         L += ["", f"Canceladas: {len(canceladas)} ({plural(sum(_pessoas(o) for o in canceladas), 'pessoa')})"]
+    com = [(o, obs_reserva(o)) for o in ativas]
+    com = sorted([(o, ob) for o, ob in com if ob], key=lambda x: _hora_local(x[0]) or (99, 0))
+    if com:  # 21/12: observações logo depois da lista
+        L += ["", f"<b>Observações 📝</b> – {plural(len(com), 'reserva')}"]
+        for o, ob in com[:25]:
+            h = _hora_local(o)
+            hora = f"{h[0]:02d}:{h[1]:02d}" if h else "--:--"
+            ob = ob if len(ob) <= 220 else ob[:217] + "…"
+            L.append(f"• {hora} – <b>{esc(_primeiro_e_ultimo(o))}</b>: {esc(ob)}")
+        if len(com) > 25:
+            L.append(f"… e mais {len(com) - 25} (toque em 📝 Observações)")
     return L
+
+
+def _primeiro_e_ultimo(o) -> str:
+    n = _nome_completo(o).split()
+    return " ".join(n[:1] + n[-1:]) if len(n) > 1 else (n[0] if n else "")
 
 
 _RX_OBS = re.compile(r"(note|obs|coment|comment|request|remark|special|descri|message|mensag|preferen|ocasi|occasion)", re.I)
