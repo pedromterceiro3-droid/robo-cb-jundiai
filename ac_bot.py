@@ -106,7 +106,7 @@ def _ico(u):
 
 # ------------------------------------------------------------------ telas
 # ------------------------------------------------------------------ modo LIVRE (14/12, pedido do Pedro)
-# Suspende TODAS as automações do ar (horários, períodos desligados, varredura, automático 23°, alertas e
+# Suspende TODAS as automações do ar (horários, períodos desligados, varredura, automático, alertas e
 # conferências): os aparelhos ficam livres para qualquer mudança. Registra quem autorizou. Ao tocar em
 # "Automático", tudo volta como estava configurado.
 def livre() -> dict:
@@ -140,7 +140,7 @@ async def mudar_livre(bot, ligar: bool, quem: str, uid) -> str:
         lv = {"ativo": True, "por": quem, "uid": uid, "desde": agora.isoformat(),
               "desde_txt": agora.strftime("%d/%m %H:%M"), "hist": hist + [f"{agora:%d/%m %H:%M} LIVRE por {quem}"]}
         txt = (f"🔓 <b>Ar-condicionado em MODO LIVRE</b>\nAutorizado por <b>{B.esc(quem)}</b> às {agora:%H:%M}.\n"
-               "Horários, períodos desligados, automático 23° e alertas estão suspensos: os aparelhos "
+               "Horários, períodos desligados, automático e alertas estão suspensos: os aparelhos "
                "ficam livres para qualquer mudança.\n🌙 A varredura das 23:30 continua valendo (segurança).\n"
                "Para voltar às regras: menu do ar → 🤖 AUTOMÁTICO.")
     else:
@@ -150,7 +150,7 @@ async def mudar_livre(bot, ligar: bool, quem: str, uid) -> str:
             dur = f" (o livre durou {m // 60}h{m % 60:02d}, autorizado por {lv.get('por', '?')})"
         lv = {"ativo": False, "hist": hist + [f"{agora:%d/%m %H:%M} AUTOMÁTICO por {quem}"]}
         txt = (f"🤖 <b>Ar-condicionado de volta ao AUTOMÁTICO</b>\nPor <b>{B.esc(quem)}</b> às {agora:%H:%M}"
-               f"{B.esc(dur)}.\nHorários, períodos desligados, varredura, automático 23° e alertas voltaram a valer.")
+               f"{B.esc(dur)}.\nHorários, períodos desligados, varredura, automático e alertas voltaram a valer.")
     B.gravar(_arq("ac_livre.json"), lv)
     try:
         await avisar(bot, txt)
@@ -169,7 +169,7 @@ def kb_menu():
                [Bt("⏰ Horários", callback_data="ac|h"), Bt("📷 Ver imagem", callback_data="ac|img")],
                [Bt("🔓 Ligar fora do horário programado", callback_data="ac|lf")],
                [Bt("🧪 Testar equipamentos", callback_data="ac|tt"), Bt(f"🤖 Automático {AI._num(auto_cfg()['alvo'])}", callback_data="ac|au|v")],
-               [Bt("🚀 Turbo 19°", callback_data="ac|tb"), Bt("🌿 Econômico 23,5°", callback_data="ac|ec")],
+               [Bt("🚀 Turbo 19°", callback_data="ac|tb"), Bt(f"🌿 Econômico {AI._num(ECO_TEMP)}", callback_data="ac|ec")],
                [Bt(_rotulo_pre(), callback_data="ac|pr|v")],
                [_botao_livre()],
                [Bt("🔄 Atualizar", callback_data="ac|mr"), Bt("Fechar", callback_data="ac|x")]])
@@ -182,7 +182,7 @@ def kb_principal():
                [Bt("🔎 Quem está ligado", callback_data="ac|cfn"), Bt("🔄 Atualizar", callback_data="ac|r")],
                [Bt("🔓 Ligar fora do horário programado", callback_data="ac|lf")],
                [Bt("🧪 Testar equipamentos", callback_data="ac|tt"), Bt(f"🤖 Automático {AI._num(auto_cfg()['alvo'])}", callback_data="ac|au|v")],
-               [Bt("🚀 Turbo 19°", callback_data="ac|tb"), Bt("🌿 Econômico 23,5°", callback_data="ac|ec")],
+               [Bt("🚀 Turbo 19°", callback_data="ac|tb"), Bt(f"🌿 Econômico {AI._num(ECO_TEMP)}", callback_data="ac|ec")],
                [Bt(_rotulo_pre(), callback_data="ac|pr|v")],
                [_botao_livre()]])
 
@@ -197,13 +197,23 @@ def legenda(ac) -> str:
     return "\n".join(L)
 
 
+def texto_sem_dados(motivo: str) -> str:
+    return (f"⚠️ <b>Sem dados do ar agora</b>\n{B.esc(motivo)}\n\n" + (texto_livre() + "\n\n" if livre_ativo() else "")
+            + "Dá para suspender ou religar as automações mesmo assim:")
+
+
+def kb_sem_dados():
+    return Kb([[_botao_livre()], [Bt("🔄 Tentar de novo", callback_data="ac|menu")],
+               [Bt("⬅️ Voltar", callback_data="ac|x")]])
+
+
 async def cmd_ac(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     try:
         ac = await asyncio.to_thread(retrato)
         png = await asyncio.to_thread(AI.desenhar, ac["unidades"], ac.get("gerado"))
     except Exception as e:
-        await msg.reply_text(f"Não consegui ver o ar-condicionado agora: {e}")
+        await msg.reply_text(B.limpar_texto(texto_sem_dados(str(e)[:200])), parse_mode=ParseMode.HTML, reply_markup=kb_sem_dados())
         return
     await msg.reply_photo(io.BytesIO(png), caption=legenda(ac), parse_mode=ParseMode.HTML,
                           reply_markup=kb_principal())
@@ -321,8 +331,22 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         ac = await asyncio.to_thread(retrato)
     except Exception as e:
-        await q.answer(f"Sem dados do ar: {str(e)[:150]}", show_alert=True)
-        return
+        if acao not in ("lv", "menu"):
+            await q.answer(f"Sem dados do ar: {str(e)[:150]}", show_alert=True)
+            return
+        # 23/12: LIVRE/AUTOMÁTICO funciona mesmo com o notebook ou a central fora do ar
+        ac = {"unidades": [], "sem_dados": str(e)[:200]}
+        if acao == "menu":
+            await q.answer()
+            t = B.limpar_texto(texto_sem_dados(ac["sem_dados"]))
+            if q.message.photo or _eh_painel(q.message):
+                await q.message.reply_text(t, parse_mode=ParseMode.HTML, reply_markup=kb_sem_dados())
+            else:
+                try:
+                    await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb_sem_dados())
+                except Exception:
+                    pass  # já está nessa tela
+            return
     if acao == "r":
         png = await asyncio.to_thread(AI.desenhar, ac["unidades"], ac.get("gerado"))
         try:
@@ -349,7 +373,7 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.answer()
             if quer:
                 txt = ("🔓 <b>Modo LIVRE</b>\nSuspende as automações do ar: horários, períodos desligados, "
-                       "automático 23° e alertas. Os aparelhos ficam livres até alguém tocar em 🤖 AUTOMÁTICO.\n"
+                       "automático e alertas. Os aparelhos ficam livres até alguém tocar em 🤖 AUTOMÁTICO.\n"
                        "🌙 A varredura das 23:30 continua valendo (segurança).\n\n"
                        f"Quem autoriza: <b>{B.esc(nome)}</b>. Confirma?")
             else:
@@ -363,7 +387,7 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         await q.answer("Feito.")
         txt = await mudar_livre(context.bot, quer, nome, q.from_user.id)
-        await tela(txt, kb_principal())
+        await tela(txt, kb_sem_dados() if ac.get("sem_dados") else kb_principal())
         return
     if acao == "au":  # controle automático (alvo 22° desde 21/12)
         op = partes[2]
@@ -618,7 +642,7 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
                    f"{len(us) - len(desl)} de {len(us)} ligados"
                    + (f" (vão ligar <b>{len(desl)}</b>)." if desl else " (já estão todos ligados).")
                    + "\nEnquanto valer, o robô <b>não desliga</b> nem muda esses aparelhos (sem rodízio do automático "
-                   "23° e sem período desligado). O desligamento da noite e a varredura das 23:30 continuam valendo."
+                   "e sem período desligado). O desligamento da noite e a varredura das 23:30 continuam valendo."
                    "\n\nToque nas áreas para marcar/desmarcar (☑️) e escolha <b>por quanto tempo</b>:")
             linhas += [[Bt(f"{ic} 1 hora", callback_data=f"ac|{g}|1|{mk}"),
                         Bt(f"{ic} 2 horas", callback_data=f"ac|{g}|2|{mk}")],
@@ -781,8 +805,48 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
 _ULT_ERRO_PEDIDO = 0.0
 
 
+# 23/12 (segurança): o robô nunca liga nem ajusta SOZINHO um aparelho com erro (desligar pode).
+def _com_erro(u) -> bool:
+    return str(u.get("erro", "0")) not in ("0", "")
+
+
+def _origem_auto(origem) -> bool:
+    return str(origem).split(":")[0] in ("horario", "pre", "bloqueio", "auto")
+
+
+async def avisar_pulados(bot, pulados):
+    """Diz no tópico do ar quais aparelhos ficaram de fora por erro (cada aparelho/código 1 vez por dia)."""
+    st = B.ler(_arq("ac_pulados.json"), {})
+    hoje = _agora().date().isoformat()
+    if st.get("dia") != hoje:
+        st = {"dia": hoje, "ja": []}
+    novos = [u for u in pulados if f"{u['id']}|{u.get('erro')}" not in st["ja"]]
+    if not novos:
+        return
+    st["ja"] += [f"{u['id']}|{u.get('erro')}" for u in novos]
+    B.gravar(_arq("ac_pulados.json"), st)
+    try:
+        await avisar(bot, "🛑 <b>Não vou ligar nem ajustar sozinho (aparelho com erro)</b>\n"
+                     + "\n".join(f"• {B.esc(u['nome'])}: {AI.erro_txt(u['erro'])}" for u in novos)
+                     + "\nQuando o erro sumir, eles voltam às regras automáticas.")
+    except Exception:
+        B.log.warning("AC: aviso de aparelhos com erro falhou", exc_info=True)
+
+
+async def sem_erro(bot, lst):
+    """Tira da lista os aparelhos com erro (e avisa). Usar antes de ligar/ajustar automaticamente."""
+    ruins = [u for u in lst if _com_erro(u)]
+    if ruins:
+        await avisar_pulados(bot, ruins)
+    return [u for u in lst if not _com_erro(u)]
+
+
 async def pedir(bot, ligar, lst, origem, chat, msg_id, texto, editar, temp=None, acompanhar=True):
     import ac_local
+    if (ligar or temp is not None) and _origem_auto(origem):  # última barreira
+        lst = await sem_erro(bot, lst)
+        if not lst:
+            return
     if temp is None:
         try:
             rel_marcar_origem(lst, origem)
@@ -1186,6 +1250,12 @@ async def horarios_tick(bot, ac, est, so_varredura=False):
                 pass
         mantidos = [u for u in lst if str(u["id"]) in set(it.get("manter") or [])]
         lst = [u for u in lst if str(u["id"]) not in set(it.get("manter") or [])]
+        if ligar:
+            antes_ = len(lst)
+            lst = await sem_erro(bot, lst)
+            if antes_ and not lst:
+                await avisar(bot, f"{h['hora']}: não liguei nada ({B.esc(quem)}): os desligados estão com erro.")
+                continue
         if not lst:
             if ligar:
                 await avisar(bot, f"{h['hora']}: nada a ligar ({B.esc(quem)} já ligados).")
@@ -1815,7 +1885,11 @@ async def pre_tick(bot, ac, est):
         for v in (est.get("bloq") or {}).values():
             if v.get("inicio_feito") and not v.get("fim_feito"):
                 v["libera"] = sorted(set(v.get("libera") or []) | ids)
+        alvos_ = await sem_erro(bot, alvos_)
         lst = [u for u in alvos_ if not u.get("ligado")]
+        if not alvos_:
+            await avisar(bot, "🏠 <b>Abertura de casa</b>: não liguei nada, todos os aparelhos dela estão com erro.")
+            return
         texto = (f"🏠 <b>Abertura de casa</b> ({c['inicio']}–{c['fim']}): ligando em {AI._num(c['temp'])} "
                  + (", ".join(B.esc(u["nome"]) for u in lst) if lst else "(já estavam ligados; só ajusto a temperatura)")
                  + f". Às {c['fim']} desligo de novo.")
@@ -1939,6 +2013,7 @@ async def bloqueio_tick(bot, ac, est):
                 continue
             ids = set(st.get("religar") or [])
             lst = [u for u in bate if str(u["id"]) in ids and not u.get("ligado")]
+            lst = await sem_erro(bot, lst)
             if not lst:
                 continue
             texto = (f"▶️ <b>{r['fim']}: religando o ar</b> que foi desligado na pausa ({len(lst)}):\n"
@@ -2177,7 +2252,7 @@ async def cmd_configurar_gerencia(update: Update, context: ContextTypes.DEFAULT_
 #  Proteções: cada aparelho fica no mínimo 15 min ligado/desligado; 1 ação por área a cada 10 min;
 #  sempre fica pelo menos 1 ligado na área; quem religar na mão um aparelho que o robô desligou
 #  tem 1 h de folga (o robô não mexe nele); teste de equipamentos e períodos desligados têm prioridade.
-ECO_TEMP = 23.5  # 17/12: modo econômico (todos ligados, ajuste 23,5°)
+ECO_TEMP = 22.0  # 23/12: modo econômico em 22° (antes 23,5°; ambiente muito quente). Todos ligados
 TURBO_TEMP = 19.0  # 17/12: turbo (todos ligados, ajuste 19°)
 AUTO_AREAS = ["Salão Jeri", "Salão Canoa", "Eventos", "Recepção", "Bar"]
 # 21/12: clientes reclamando de calor → alvo 22° (antes 23°). Decide pela MÉDIA do ambiente de todos os
@@ -2265,12 +2340,30 @@ async def auto_tick(bot, ac, est):
     alvo, banda = float(c["alvo"]), float(c["banda"])
     # 1) trava o ajuste em 23°
     sp = a.setdefault("sp", {})
+    tent = a.setdefault("tent", {})  # 23/12: no máximo 3 tentativas de ajuste por aparelho/alvo/dia
+    dia_ = hj.date().isoformat()
+    for u in gerir:
+        k = str(u["id"])
+        if k in tent and (tent[k].get("dia") != dia_ or tent[k].get("alvo") != alvo
+                          or (u.get("alvo") is not None and abs(u["alvo"] - alvo) < 0.5)):
+            tent.pop(k)
     corrigir = [u for u in gerir if u.get("ligado") and u.get("alvo") is not None and abs(u["alvo"] - alvo) >= 0.5
-                and str(u["id"]) not in manual and agora - sp.get(str(u["id"]), 0) > 5 * 60]
+                and str(u["id"]) not in manual and agora - sp.get(str(u["id"]), 0) > 5 * 60 and not _com_erro(u)]
+    desistir = [u for u in corrigir if tent.get(str(u["id"]), {}).get("n", 0) >= 3]
+    corrigir = [u for u in corrigir if u not in desistir]
+    novos_ = [u for u in desistir if not tent[str(u["id"])].get("avisado")]
+    if novos_:
+        for u in novos_:
+            tent[str(u["id"])]["avisado"] = True
+        await avisar(bot, f"⚠️ <b>A central não aceitou o ajuste de {AI._num(alvo)}</b> (3 tentativas). Parei de insistir em:\n"
+                     + "\n".join(f"• {B.esc(u['nome'])}: continua em {AI._num(u.get('alvo'))}" for u in novos_)
+                     + "\nConfira na central LG se a temperatura desses aparelhos está travada.")
     if corrigir:
         await pedir(bot, None, corrigir, "auto:ajuste", chat, None, "", False, temp=alvo, acompanhar=False)
         for u in corrigir:
-            sp[str(u["id"])] = agora
+            k = str(u["id"])
+            sp[k] = agora
+            tent[k] = {"dia": dia_, "alvo": alvo, "n": tent.get(k, {}).get("n", 0) + 1}
         _auto_log(a, "ajuste → " + AI._num(alvo) + ": " + ", ".join(
             f"{u['nome']} (estava {AI._num(u.get('alvo'))})" for u in corrigir))
     # 2) rodízio por área pela média do ambiente
@@ -2669,7 +2762,7 @@ def painel(ac, vista: int | None = None) -> tuple[str, Kb, str]:
         rot = "🔓 MODO LIVRE"
     linhas.append([Bt(rot, callback_data="ac|au|v"), _botao_livre()])
     linhas.append([Bt("🔓 Ligar fora do horário", callback_data="ac|lf"), Bt("🚀 Turbo 19°", callback_data="ac|tb")])
-    linhas.append([Bt("🌿 Econômico 23,5°", callback_data="ac|ec")])
+    linhas.append([Bt(f"🌿 Econômico {AI._num(ECO_TEMP)}", callback_data="ac|ec")])
     linhas.append([Bt("☰ Menu completo do ar", callback_data="ac|menu")])
     assin = "|".join(f"{x['id']}:{int(bool(x.get('ligado')))}:{x.get('erro', '0')}" for x in sorted(u, key=lambda x: x["id"]))
     return "\n".join(L), Kb(linhas), f"{vista}|{rot}|{assin}"

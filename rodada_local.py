@@ -29,7 +29,19 @@ def carregar_env():
             os.environ[k.strip()] = v
 
 
+def copiar_vigia():
+    """23/12: mantém atualizada a cópia do vigia (o Agendador de Tarefas do Windows roda a de robo_local)."""
+    try:
+        import shutil
+        o, d = PASTA / "vigia_notebook.py", GUARDA / "vigia_notebook.py"
+        if o.exists() and (not d.exists() or o.read_bytes() != d.read_bytes()):
+            shutil.copyfile(o, d)
+    except Exception as e:
+        print(f"vigia não copiado: {e}")
+
+
 def main():
+    copiar_vigia()
     carregar_env()
     import tomllib
 

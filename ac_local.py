@@ -256,6 +256,7 @@ def rodada_notebook(guarda: Path) -> dict:
         unid = c.unidades()
         por_id = {u["id"]: u for u in unid}
         mexeu = False
+        respostas = {}
         for p in pedidos:
             if p["id"] in feitos or p.get("tipo"):  # pedidos de outros módulos (iFood…) não são do ar
                 continue
@@ -266,7 +267,8 @@ def rodada_notebook(guarda: Path) -> dict:
             try:
                 if p.get("temp") is not None:
                     lps = [(por_id.get(a["id"]) or {}).get("lp_alvo") or a.get("lp_alvo") for a in p["alvos"]]
-                    c.definir(lps, f"{p['temp']:g}")
+                    resp = c.definir(lps, f"{p['temp']:g}")
+                    respostas[p["id"]] = str(resp)[:200]
                     acao = f"ajuste {p['temp']:g}°"
                 else:
                     lps = [(por_id.get(a["id"]) or {}).get("lp_oper") or a.get("lp") for a in p["alvos"]]
@@ -292,6 +294,11 @@ def rodada_notebook(guarda: Path) -> dict:
                     else:
                         errados = [a["nome"] for a in p["alvos"]
                                    if (por_id.get(a["id"]) or {}).get("ligado") != p["ligar"]]
+                    if errados and p.get("temp") is not None:  # 23/12: guarda o motivo no diário
+                        det = [f"{a['nome']}={(por_id.get(a['id']) or {}).get('alvo')} {(por_id.get(a['id']) or {}).get('travas') or ''}"
+                               for a in p["alvos"] if a["nome"] in errados][:3]
+                        _diario(f"ajuste {p['temp']:g} não pegou ({p.get('origem')}): {'; '.join(det)} | resposta: "
+                                f"{respostas.get(p['id'], '?')}")
                     f["msg"] = "confirmado na central" if not errados else \
                         "enviado, mas a central ainda não mostra a mudança em: " + ", ".join(errados[:8])
         out["unidades"] = unid

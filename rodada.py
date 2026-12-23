@@ -176,6 +176,11 @@ async def processar_mensagens(app, estado):
 
 async def tique_rapido(app):
     """A cada ~1 min enquanto escuta: fila da Tagme e ar-condicionado (respostas, erros, horários)."""
+    try:  # 23/12: notebook parado? inicia outra rodada e avisa o gestor
+        import vigia_nuvem
+        await vigia_nuvem.tick(app.bot, B)
+    except Exception:
+        log.exception("Erro no vigia do notebook")
     if B.TG and B.tg_cfg().get("ativo", True):
         try:
             await B.vigiar_fila(ctx(app))

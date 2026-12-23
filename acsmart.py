@@ -190,6 +190,9 @@ class Central:
                 "agenda": str(v("schedule")).upper() == "ON", "tipo": v("dmodel"),
                 "lp_oper": (a.get("oper") or {}).get("lp_id"),
                 "lp_alvo": (a.get("ac_settemp") or {}).get("lp_id"),
+                # 23/12: travas/limites de temperatura (para entender ajuste que a central não aceita)
+                "travas": {k: x.get("lp_value") for k, x in a.items()
+                           if any(t in str(k).lower() for t in ("lock", "limit", "min", "max", "upper", "lower"))},
             })
         return saida
 
