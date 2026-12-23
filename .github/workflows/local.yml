@@ -51,11 +51,12 @@ jobs:
           volta=0
           ok=0
           while [ "$(date +%s)" -lt "$fim" ]; do
-            if python rodada_local.py "$RUNNER_TEMP/local.enc"; then
+            # 23/12: limite de tempo: se a leitura travar (internet/central), encerra e tenta de novo
+            if /usr/bin/timeout -k 20 720 python rodada_local.py "$RUNNER_TEMP/local.enc"; then
               rm -rf "$RUNNER_TEMP/loc" && mkdir "$RUNNER_TEMP/loc" && cp "$RUNNER_TEMP/local.enc" "$RUNNER_TEMP/loc/"
               ( cd "$RUNNER_TEMP/loc" && git init -q -b local && git add local.enc \
                 && git -c user.name="robo" -c user.email="robo@users.noreply.github.com" commit -q -m "local" \
-                && git push -q -f "$GH_URL" local ) && { ok=1; echo "$(date +%H:%M) dados entregues"; } \
+                && /usr/bin/timeout -k 10 90 git push -q -f "$GH_URL" local ) && { ok=1; echo "$(date +%H:%M) dados entregues"; } \
                 || echo "$(date +%H:%M) falhou ao entregar"
             else
               echo "$(date +%H:%M) falhou ao ler a Tagme"
@@ -63,12 +64,13 @@ jobs:
             sleep 45
             volta=$((volta + 1))
             if [ $((volta % 5)) = 0 ]; then  # código novo no GitHub? encerra para o próximo usar a versão nova
-              novo=$(git ls-remote "$GH_URL" refs/heads/main 2>/dev/null | cut -f1)
+              # 23/12: "|| true": uma queda rápida da internet aqui derrubava o laço inteiro (erro 128)
+              novo=$(/usr/bin/timeout -k 10 60 git ls-remote "$GH_URL" refs/heads/main 2>/dev/null | cut -f1 || true)
               if [ -n "$novo" ] && [ "$novo" != "$GITHUB_SHA" ]; then echo "código novo: recomeçando"; break; fi
             fi
           done
           # encomenda a próxima rodada já (ela começa assim que esta terminar): sem buraco de 10-30 min
-          curl -s -o /dev/null -w "próxima rodada encomendada: HTTP %{http_code}\n" -X POST \
+          curl -s --max-time 30 --retry 5 --retry-delay 10 --retry-all-errors -o /dev/null -w "próxima rodada encomendada: HTTP %{http_code}\n" -X POST \
             -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${{ github.repository }}/actions/workflows/local.yml/dispatches" \
             -d '{"ref":"main"}' || true
