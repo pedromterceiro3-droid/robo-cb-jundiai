@@ -74,6 +74,21 @@ def ultimo_evento() -> tuple[str, float]:
             (datetime.now(timezone.utc) - t).total_seconds() / 60)
 
 
+def parado_em_erro() -> float:
+    """23/12: minutos desde que o registro parou logo depois de "Back off … before next retry" (0 = não é o caso).
+    O robô vivo tentaria de novo em segundos e escreveria; se o registro parou ali, ele congelou."""
+    try:
+        f = max((RUNNER / "_diag").glob("Runner_*.log"), key=lambda x: x.stat().st_mtime)
+        with open(f, "rb") as h:
+            h.seek(max(0, f.stat().st_size - 4000))
+            fim = h.read().decode("utf-8", "replace").strip().splitlines()[-3:]
+        if any("before next retry" in x or "Retrying until reconnected" in x for x in fim):
+            return (time.time() - f.stat().st_mtime) / 60
+    except Exception:
+        pass
+    return 0
+
+
 def idade_local() -> float:
     try:
         return (time.time() - (GUARDA / "local.enc").stat().st_mtime) / 60
@@ -93,12 +108,14 @@ def idade_nuvem() -> float | None:
         return None
 
 
-def decidir(n_ouv, n_trab, evento, idade_ev, local, nuvem) -> str:
+def decidir(n_ouv, n_trab, evento, idade_ev, local, nuvem, em_erro=0) -> str:
     """Motivo para religar ("" = está tudo bem)."""
     if n_ouv == 0:
         return "o robô estava fechado"
     if n_ouv > 1:
         return f"havia {n_ouv} cópias do robô abertas"
+    if em_erro >= 10 and n_trab == 0:
+        return f"congelou depois de uma queda da internet (sem registro há {int(em_erro)} min)"
     if evento == "rodando" and idade_ev >= SEM_SINAL_MIN and local >= SEM_SINAL_MIN:
         return f"rodada travada (nada entregue há {int(min(local, 9999))} min)"
     if evento == "rodando" and n_trab == 0 and idade_ev >= 5:
@@ -141,7 +158,7 @@ def main():
     ouv, trab, jan = processos()
     ev, idade_ev = ultimo_evento()
     nuvem = idade_nuvem()
-    motivo = decidir(len(ouv), len(trab), ev, idade_ev, idade_local(), nuvem)
+    motivo = decidir(len(ouv), len(trab), ev, idade_ev, idade_local(), nuvem, parado_em_erro())
     if "--teste" in sys.argv:
         print(f"Robo aberto: {len(ouv)} | trabalhando: {len(trab)} | ultimo evento: {ev} ha {idade_ev:.0f} min | "
               f"ultima entrega na nuvem: {'sem resposta' if nuvem is None else f'{nuvem:.0f} min'}")
