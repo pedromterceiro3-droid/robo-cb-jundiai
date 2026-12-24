@@ -275,6 +275,12 @@ async def _redesenhar(bot, d, mid):
 # ------------------------------------------------------------------ mensagens do tópico
 async def on_mensagem(update: Update, context) -> bool:
     msg = update.effective_message
+    # 24/12: comando COPIADO com letra de código chega como texto comum e o Telegram não o trata como comando
+    cmd = re.match(r"/(configurar_consumos|consumos)(?:@\w+)?\b\s*(.*)", (msg.text or "").strip(), re.S) if msg else None
+    if cmd:
+        context.args = cmd.group(2).split()
+        await (cmd_configurar if cmd.group(1) == "configurar_consumos" else cmd_consumos)(update, context)
+        return True
     if not msg or not no_topico(msg):
         return False
     alvo = str(msg.reply_to_message.message_id) if msg.reply_to_message else None
