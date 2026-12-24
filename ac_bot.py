@@ -199,6 +199,7 @@ def kb_menu():
                [Bt("🧪 Testar equipamentos", callback_data="ac|tt"), Bt(f"🤖 Automático {AI._num(auto_cfg()['alvo'])}", callback_data="ac|au|v")],
                [Bt("🚀 Turbo 19°", callback_data="ac|tb"), Bt(f"🌿 Econômico {AI._num(ECO_TEMP)}", callback_data="ac|ec")],
                [Bt(_rotulo_pre(), callback_data="ac|pr|v")],
+               [Bt(_rotulo_part(), callback_data="ac|pt|v")],
                [_botao_livre()],
                [Bt("🔄 Atualizar", callback_data="ac|mr"), Bt("Fechar", callback_data="ac|x")]])
 
@@ -212,6 +213,7 @@ def kb_principal():
                [Bt("🧪 Testar equipamentos", callback_data="ac|tt"), Bt(f"🤖 Automático {AI._num(auto_cfg()['alvo'])}", callback_data="ac|au|v")],
                [Bt("🚀 Turbo 19°", callback_data="ac|tb"), Bt(f"🌿 Econômico {AI._num(ECO_TEMP)}", callback_data="ac|ec")],
                [Bt(_rotulo_pre(), callback_data="ac|pr|v")],
+               [Bt(_rotulo_part(), callback_data="ac|pt|v")],
                [_botao_livre()]])
 
 
@@ -613,6 +615,32 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.message.reply_text(B.limpar_texto(txt), parse_mode=ParseMode.HTML, reply_markup=kb)
         except Exception:
             pass
+    elif acao == "pt":  # 24/12: partida das 11h em turbo
+        op = partes[2] if len(partes) > 2 else "v"
+        c = part_cfg()
+        if op == "go":
+            if ac.get("sem_dados"):
+                await q.answer("Não mandei: a central do ar está sem resposta agora.", show_alert=True)
+                return
+            await q.answer("Ligando…")
+            try:
+                await q.edit_message_reply_markup(None)
+            except Exception:
+                pass
+            est = B.ler(_arq("ac_estado.json"), {})
+            await part_iniciar(context.bot, ac, est, {"dia": _agora().date().isoformat()})
+            B.gravar(_arq("ac_estado.json"), est)
+            return
+        if op in ("on", "off"):
+            c["ativo"] = op == "on"
+        elif op == "a":
+            a = AI.ORDEM[int(partes[3])]
+            c["areas"] = [x for x in c["areas"] if x != a] if a in c["areas"] else c["areas"] + [a]
+        if op != "v":
+            c["por"] = f"{q.from_user.first_name} em {_agora():%d/%m %H:%M}"
+            B.gravar(_arq("ac_partida.json"), c)
+        await q.answer("Pronto ✅" if op != "v" else None)
+        await mostrar(*tela_part(ac))
     elif acao == "pr":  # 20/12: "Abertura de casa" (liga alguns aparelhos 8:30–10:00 a 22°)
         op = partes[2] if len(partes) > 2 else "v"
         c = pre_cfg()
@@ -830,7 +858,7 @@ def _com_erro(u) -> bool:
 
 
 def _origem_auto(origem) -> bool:
-    return str(origem).split(":")[0] in ("horario", "pre", "bloqueio", "auto")
+    return str(origem).split(":")[0] in ("horario", "pre", "bloqueio", "auto", "partida")
 
 
 async def avisar_pulados(bot, pulados):
@@ -1070,6 +1098,11 @@ async def vigiar(context: ContextTypes.DEFAULT_TYPE):
         ac = await asyncio.to_thread(retrato)
     except Exception as e:
         txt = str(e)
+        try:
+            await part_sem_leitura(bot, est, txt)
+            B.gravar(_arq("ac_estado.json"), est)
+        except Exception:
+            B.log.exception("AC: aviso da partida falhou")
         # notebook parado já é avisado pela Tagme; aqui só o caso da central em si
         if "central" in txt:
             # falha passageira (internet da loja, central derruba a sessão) não vira alerta: só depois de 10 min
@@ -1145,6 +1178,10 @@ async def vigiar(context: ContextTypes.DEFAULT_TYPE):
 
     # 3) horários automáticos (desligar: aviso N min antes, com botão de adiar)
     solto = livre_ativo()  # modo LIVRE: nenhuma automação mexe nos aparelhos (menos a varredura das 23:30)
+    try:
+        await part_tick(bot, ac, est)
+    except Exception:
+        B.log.exception("AC: partida das 11h falhou")
     await horarios_tick(bot, ac, est, so_varredura=solto)
     if not solto:
         await conferencias_tick(bot, ac, est)
@@ -1938,6 +1975,156 @@ async def pre_tick(bot, ac, est):
         B.gravar(_arq("ac_pre.json"), c)
 
 
+# ------------------------------------------------------------------ 24/12: partida das 11h (pedido do Pedro)
+# Às 11:00 liga os salões em TURBO (19°) por 30 min e depois devolve ao controle normal (alvo do automático).
+PART_PADRAO = {"ativo": True, "inicio": "11:00", "minutos": 30, "areas": ["Salão Jeri", "Salão Canoa", "Recepção", "Bar"]}
+PART_JANELA = 60  # se a central voltar atrasada, ainda liga até 60 min depois
+PART_PERGUNTA = ("12-25", "01-01")  # pode estar fechado: não liga sozinho, pergunta com um botão
+
+
+def part_cfg() -> dict:
+    return {**PART_PADRAO, **(B.ler(_arq("ac_partida.json"), {}) or {})}
+
+
+def _rotulo_part() -> str:
+    c = part_cfg()
+    return f"⏱️ Partida das {c['inicio']} (turbo {c['minutos']} min)" + ("" if c["ativo"] else " · desligada")
+
+
+def part_alvos(ac) -> list[dict]:
+    """Áreas marcadas + o que já houver em horário de LIGAR nessa mesma hora."""
+    c, wd = part_cfg(), _agora().weekday()
+    fs = [h.get("filtro", "") for h in horarios() if h.get("ligar") and h.get("hora") == c["inicio"]
+          and (not h.get("dias") or wd in h["dias"])]
+    return [u for u in ac["unidades"] if AI.area(u["nome"]) in c["areas"] or any(_bate(u["nome"], f) for f in fs)]
+
+
+def tela_part(ac):
+    c = part_cfg()
+    us = part_alvos(ac)
+    L = [f"⏱️ <b>Partida das {c['inicio']}</b>: " + ("✅ ligada, todo dia" if c["ativo"] else "⛔ desligada"), "",
+         f"O robô liga os aparelhos das áreas marcadas em <b>{AI._num(TURBO_TEMP)}</b> por <b>{c['minutos']} min</b>. "
+         f"Depois volta para <b>{AI._num(auto_cfg()['alvo'])}</b> e o controle automático assume.",
+         f"Aparelhos: <b>{len(us)}</b> (os com erro ficam de fora).",
+         "No modo LIVRE ela não liga. Em 25/12 e 01/01 ele pergunta antes."]
+    if c.get("por"):
+        L.append(f"<i>Última mudança: {B.esc(c['por'])}</i>")
+    linhas, lin = [], []
+    for i, a in enumerate(AI.ORDEM):
+        if a in AUTO_AREAS:
+            lin.append(Bt(f"{'☑️' if a in c['areas'] else '⬜'} {a.replace('Salão ', '')}", callback_data=f"ac|pt|a|{i}"))
+            if len(lin) == 2:
+                linhas.append(lin)
+                lin = []
+    if lin:
+        linhas.append(lin)
+    linhas.append([Bt("⛔ Desligar a partida", callback_data="ac|pt|off") if c["ativo"] else
+                   Bt("✅ Ligar a partida", callback_data="ac|pt|on")])
+    linhas.append([Bt("⬅️ Voltar", callback_data="ac|menu")])
+    return "\n".join(L), Kb(linhas)
+
+
+def _part_marcar_horarios(est):
+    """O horário comum de LIGAR das 11:00 fica como feito: a partida já liga esses aparelhos."""
+    import hashlib
+    hj, c = _agora(), part_cfg()
+    hoje = hj.date().isoformat()
+    ag = est.setdefault("agenda", {})
+    for h in horarios():
+        if h.get("ligar") and h.get("hora") == c["inicio"]:
+            k = hashlib.md5(f"{hoje}|{h['hora']}|{h.get('filtro', '')}|1".encode()).hexdigest()[:10]
+            ag[k] = {"dia": hoje, "hora": h["hora"], "filtro": h.get("filtro", ""), "ligar": True, "feito": True,
+                     "prazo": _pre_hm(c["inicio"]).isoformat()}
+
+
+async def part_iniciar(bot, ac, est, st):
+    c, hj = part_cfg(), _agora()
+    us = await sem_erro(bot, part_alvos(ac))
+    st["feito"] = True
+    est["part"] = st
+    if not us:
+        await avisar(bot, f"⏱️ <b>Partida das {c['inicio']}</b>: não liguei nada, nenhum aparelho disponível sem erro.")
+        return
+    ate = time.time() + c["minutos"] * 60
+    st.update(ate=ate, ids=[str(u["id"]) for u in us])
+    folga = B.ler(_arq("ac_folga.json"), {})  # durante o turbo o automático não mexe
+    for u in us:
+        folga[str(u["id"])] = max(folga.get(str(u["id"]), 0), ate)
+    B.gravar(_arq("ac_folga.json"), folga)
+    desl = [u for u in us if not u.get("ligado")]
+    texto = (f"⏱️ <b>Partida das {c['inicio']}</b>: "
+             + (f"ligando {len(desl)} aparelho(s)" if desl else "já estavam todos ligados")
+             + f" em <b>turbo {AI._num(TURBO_TEMP)}</b> até {hj + timedelta(minutes=c['minutos']):%H:%M}. "
+             f"Depois volto para {AI._num(auto_cfg()['alvo'])}.\n" + ", ".join(B.esc(u["nome"]) for u in us[:25]))
+    m = await avisar(bot, texto)
+    chat, _ = destino()
+    if desl:
+        await pedir(bot, True, desl, "partida", chat, m.message_id if m else None, texto, editar=False)
+    await pedir(bot, True, us, "partida", chat, None, "", editar=False, temp=TURBO_TEMP, acompanhar=False)
+
+
+async def part_tick(bot, ac, est):
+    c, hj = part_cfg(), _agora()
+    hoje = hj.date().isoformat()
+    st = est.get("part") or {}
+    if st.get("dia") != hoje:
+        st = {"dia": hoje}
+    est["part"] = st
+    ini = _pre_hm(c["inicio"])
+    if c["ativo"] and not st.get("feito") and ini <= hj < ini + timedelta(minutes=PART_JANELA):
+        if livre_ativo():
+            st["feito"] = True
+            await avisar(bot, f"⏱️ {c['inicio']}: <b>não liguei o ar porque o modo LIVRE está ativo</b> (por "
+                              f"{B.esc(livre().get('por', '?'))}, desde {B.esc(livre().get('desde_txt', '?'))}). "
+                              "Para o robô voltar a cuidar, toque em AUTOMÁTICO.",
+                         reply_markup=Kb([[Bt("🚀 Ligar em turbo agora", callback_data="ac|pt|go")], [_botao_livre()]]))
+        elif hj.strftime("%m-%d") in PART_PERGUNTA:
+            st["feito"] = True
+            await avisar(bot, f"⏱️ {c['inicio']}: hoje é feriado e <b>não liguei o ar</b>. A loja abre?",
+                         reply_markup=Kb([[Bt("🚀 Sim, ligar em turbo agora", callback_data="ac|pt|go")]]))
+        else:
+            _part_marcar_horarios(est)
+            await part_iniciar(bot, ac, est, st)
+        return
+    # fim do turbo: volta ao normal. Quem está no automático é ajustado por ele; os outros, aqui (3 tentativas)
+    if st.get("ate") and time.time() >= st["ate"] and not st.get("fim") and not livre_ativo():
+        alvo = float(auto_cfg()["alvo"])
+        lst = [u for u in ac["unidades"] if str(u["id"]) in st["ids"] and u.get("ligado") and not _com_erro(u)
+               and u.get("alvo") is not None and abs(u["alvo"] - TURBO_TEMP) < 0.5 and not auto_gere(u, est)]
+        if not st.get("avisou_fim"):
+            st["avisou_fim"] = True
+            await avisar(bot, f"⏱️ Fim do turbo da partida: voltando para <b>{AI._num(alvo)}</b>.")
+        if not lst:
+            if time.time() > st["ate"] + 25 * 60:
+                st["fim"] = True
+        elif time.time() - st.get("volta_ts", 0) > 6 * 60:
+            if st.get("volta_n", 0) >= 3:
+                st["fim"] = True
+                await avisar(bot, f"⚠️ <b>Continuam em {AI._num(TURBO_TEMP)}</b> depois de 3 tentativas: "
+                             + ", ".join(B.esc(u["nome"]) for u in lst) + ". Ajustem na central ou no controle.")
+            else:
+                st["volta_n"], st["volta_ts"] = st.get("volta_n", 0) + 1, time.time()
+                await pedir(bot, None, lst, "partida", destino()[0], None, "", editar=False, temp=alvo, acompanhar=False)
+
+
+async def part_sem_leitura(bot, est, motivo):
+    """Chegou a hora de ligar e o robô está sem ler a central: avisa logo, para ligarem na mão."""
+    c, hj = part_cfg(), _agora()
+    hoje = hj.date().isoformat()
+    ini = _pre_hm(c["inicio"])
+    st = est.get("part") or {}
+    if st.get("dia") != hoje:
+        st = {"dia": hoje}
+    est["part"] = st
+    if (c["ativo"] and not livre_ativo() and not st.get("feito") and not st.get("avisou_cego")
+            and ini + timedelta(minutes=3) <= hj < ini + timedelta(minutes=PART_JANELA)):
+        st["avisou_cego"] = True
+        await avisar(bot, f"🚨 <b>{c['inicio']}: não consegui ligar o ar</b>, estou sem a leitura da central.\n"
+                          "<b>Liguem na central LG ou no controle.</b> Se a leitura voltar até "
+                          f"{ini + timedelta(minutes=PART_JANELA):%H:%M}, eu ligo o que faltar.\n"
+                          f"<i>{B.esc(motivo[:150])}</i>")
+
+
 # ------------------------------------------------------------------ bloqueios (períodos em que o ar fica desligado)
 BLOQ_PADRAO = [  # pedido do Pedro (08/12): salões, recepção, bar e WC
     {"id": "manha", "inicio": "07:00", "fim": "11:00", "filtro": "JERI CANOA RECEPÇÃO BAR WC", "religar": False},
@@ -2513,7 +2700,7 @@ async def cmd_ac_auto(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # 13/12 (pedido do Pedro): quem ligou/desligou, tempo de uso de cada aparelho, média do ambiente dos salões
 # e um resumo no fim do dia (23:50), com a planilha detalhada.
 REL_HORA = "23:50"
-ORIGEM_NOME = {"pre": "Abertura de casa", "auto": "Automático", "horario": "Horários", "bloqueio": "Períodos desligados",
+ORIGEM_NOME = {"pre": "Abertura de casa", "partida": "Partida das 11h (turbo)", "auto": "Automático", "horario": "Horários", "bloqueio": "Períodos desligados",
                "teste": "Teste de equipamentos", "turbo": "Turbo (salão todo)", "eco": "Modo econômico", "telegram": "Pessoas pelo Telegram",
                "manual": "Na central / controle remoto"}
 
