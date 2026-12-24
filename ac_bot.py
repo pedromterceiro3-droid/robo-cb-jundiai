@@ -54,8 +54,36 @@ def retrato() -> dict:
         raise RuntimeError(f"dados do ar parados desde {ger.astimezone(B.FUSO):%d/%m %H:%M}: "
                            "o notebook da loja parece desligado ou sem a janela do robô aberta")
     if ac.get("erro") and not ac.get("unidades"):
-        raise RuntimeError(ac["erro"])
+        r = ac.get("rede") or {}
+        onde = f" · lida pelo notebook {r['nome']} (rede {r.get('ip') or '?'})" if r.get("nome") else ""
+        raise RuntimeError(str(ac["erro"]) + onde)
     return ac
+
+
+def retrato_tela() -> dict:
+    """Para os MENUS (23/12): sem dados agora, mostra a última leitura boa, marcada com "sem_dados".
+    As automações continuam usando retrato(), que nunca devolve dado velho."""
+    try:
+        return retrato()
+    except Exception as e:
+        u = B.ler(_arq("ac_ultimo.json"), {})
+        return {"unidades": u.get("unidades") or [], "gerado": u.get("gerado"), "feitos": {},
+                "sem_dados": str(e)[:200]}
+
+
+def faixa_sem_dados(ac) -> str:
+    if not ac.get("sem_dados"):
+        return ""
+    try:
+        quando = f"última leitura: {datetime.fromisoformat(ac['gerado']).astimezone(B.FUSO):%d/%m %H:%M}"
+    except Exception:
+        quando = "ainda sem nenhuma leitura guardada"
+    return (f"⚠️ <b>Sem dados do ar agora</b> ({quando})\n<i>{B.esc(ac['sem_dados'])}</i>\n"
+            "Dá para navegar e mudar as regras. Ligar, desligar e ajustar só quando a leitura voltar.\n\n")
+
+
+# botões que mandam ordem para os aparelhos: com a central fora, avisam em vez de fingir que mandaram
+MANDAM = ("s", "ts", "tbg", "ecg", "tgo", "tp")
 
 
 def pode_mandar(uid) -> bool:
@@ -189,6 +217,8 @@ def kb_principal():
 
 def legenda(ac) -> str:
     u = ac["unidades"]
+    if not u:
+        return "<b>Ar-condicionado</b>"
     lig = [x for x in u if x.get("ligado")]
     err = [x for x in u if str(x.get("erro", "0")) not in ("0", "")]
     L = [f"<b>Ar-condicionado</b>: {len(lig)} ligado(s) de {len(u)}"]
@@ -197,23 +227,17 @@ def legenda(ac) -> str:
     return "\n".join(L)
 
 
-def texto_sem_dados(motivo: str) -> str:
-    return (f"⚠️ <b>Sem dados do ar agora</b>\n{B.esc(motivo)}\n\n" + (texto_livre() + "\n\n" if livre_ativo() else "")
-            + "Dá para suspender ou religar as automações mesmo assim:")
-
-
-def kb_sem_dados():
-    return Kb([[_botao_livre()], [Bt("🔄 Tentar de novo", callback_data="ac|menu")],
-               [Bt("⬅️ Voltar", callback_data="ac|x")]])
-
-
 async def cmd_ac(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
+    ac = await asyncio.to_thread(retrato_tela)
+    if ac.get("sem_dados"):  # 23/12: o menu completo abre sempre
+        await msg.reply_text(B.limpar_texto(faixa_sem_dados(ac) + "O que você quer fazer?"), parse_mode=ParseMode.HTML,
+                             reply_markup=kb_menu())
+        return
     try:
-        ac = await asyncio.to_thread(retrato)
         png = await asyncio.to_thread(AI.desenhar, ac["unidades"], ac.get("gerado"))
     except Exception as e:
-        await msg.reply_text(B.limpar_texto(texto_sem_dados(str(e)[:200])), parse_mode=ParseMode.HTML, reply_markup=kb_sem_dados())
+        await msg.reply_text(f"Não consegui desenhar o painel agora: {str(e)[:150]}", reply_markup=kb_menu())
         return
     await msg.reply_photo(io.BytesIO(png), caption=legenda(ac), parse_mode=ParseMode.HTML,
                           reply_markup=kb_principal())
@@ -328,24 +352,17 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer()
         await q.message.delete()
         return
-    try:
-        ac = await asyncio.to_thread(retrato)
-    except Exception as e:
-        if acao not in ("lv", "menu"):
-            await q.answer(f"Sem dados do ar: {str(e)[:150]}", show_alert=True)
+    ac = await asyncio.to_thread(retrato_tela)
+    if ac.get("sem_dados"):
+        if acao in MANDAM:
+            await q.answer("Não mandei: a central do ar está sem resposta agora. Tente quando a leitura voltar, "
+                           "ou use o controle/central na loja.", show_alert=True)
             return
-        # 23/12: LIVRE/AUTOMÁTICO funciona mesmo com o notebook ou a central fora do ar
-        ac = {"unidades": [], "sem_dados": str(e)[:200]}
-        if acao == "menu":
-            await q.answer()
-            t = B.limpar_texto(texto_sem_dados(ac["sem_dados"]))
-            if q.message.photo or _eh_painel(q.message):
-                await q.message.reply_text(t, parse_mode=ParseMode.HTML, reply_markup=kb_sem_dados())
-            else:
-                try:
-                    await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb_sem_dados())
-                except Exception:
-                    pass  # já está nessa tela
+        if acao in ("r", "pnr"):
+            await q.answer("Ainda sem dados do ar: o que está na tela é a última leitura.", show_alert=True)
+            return
+        if not ac["unidades"] and acao not in ("lv", "menu", "h", "mr"):
+            await q.answer("Ainda não tenho nenhuma leitura do ar guardada.", show_alert=True)
             return
     if acao == "r":
         png = await asyncio.to_thread(AI.desenhar, ac["unidades"], ac.get("gerado"))
@@ -357,6 +374,7 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.answer("Já está atualizado")
         return
     async def tela(texto, kb):
+        texto = faixa_sem_dados(ac) + texto
         # da imagem: menu novo embaixo; de um menu em texto: troca o próprio menu (navegação)
         if q.message.photo or _eh_painel(q.message):
             await q.message.reply_text(B.limpar_texto(texto), parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -387,7 +405,7 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         await q.answer("Feito.")
         txt = await mudar_livre(context.bot, quer, nome, q.from_user.id)
-        await tela(txt, kb_sem_dados() if ac.get("sem_dados") else kb_principal())
+        await tela(txt, kb_principal())
         return
     if acao == "au":  # controle automático (alvo 22° desde 21/12)
         op = partes[2]
@@ -469,9 +487,9 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if acao == "mr":  # 17/12: atualizar o menu em texto (o "r" é o da imagem)
         try:
-            await q.edit_message_text(B.limpar_texto(legenda(ac) + "\n\nO que você quer fazer?"),
+            await q.edit_message_text(B.limpar_texto(faixa_sem_dados(ac) + legenda(ac) + "\n\nO que você quer fazer?"),
                                       parse_mode=ParseMode.HTML, reply_markup=kb_menu())
-            await q.answer("Atualizado")
+            await q.answer("Ainda sem dados do ar" if ac.get("sem_dados") else "Atualizado")
         except Exception:
             await q.answer("Já está atualizado")
         return
@@ -508,6 +526,7 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
     volta_pedida = partes[4] if acao == "c" and len(partes) > 4 else (partes[3] if acao == "u" and len(partes) > 3 else "")
 
     async def mostrar(texto, kb):
+        texto = faixa_sem_dados(ac) + texto
         # a partir da imagem ou da conferência: manda um menu novo; dentro de um menu: troca o próprio menu
         if q.message.photo or volta_pedida in ("cf", "pn") or _eh_painel(q.message):
             await q.message.reply_text(B.limpar_texto(texto), parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -1068,6 +1087,7 @@ async def vigiar(context: ContextTypes.DEFAULT_TYPE):
         return
     est["falhas_seg"] = 0
     est.pop("falha_desde", None)
+    B.gravar(_arq("ac_ultimo.json"), {"gerado": ac.get("gerado"), "unidades": ac["unidades"]})
     if est.get("falha"):
         est["falha"] = None
         await avisar(bot, "A leitura da central do ar voltou a funcionar ✅")

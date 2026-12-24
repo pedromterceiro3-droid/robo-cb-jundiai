@@ -206,6 +206,21 @@ def _diario(txt: str):
         pass
 
 
+def _rede() -> dict:
+    """Nome e IP deste notebook no caminho até a central (mostra se ele está em outra rede)."""
+    import platform
+    import socket
+    d = {"nome": platform.node(), "ip": ""}
+    try:
+        import acsmart
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as x:  # UDP: não envia nada, só escolhe a placa
+            x.connect((acsmart.ip(), 443))
+            d["ip"] = x.getsockname()[0]
+    except Exception:
+        pass
+    return d
+
+
 def rodada_notebook(guarda: Path) -> dict:
     """Executa os pedidos novos e lê a central. Devolve a parte "ac" do retrato."""
     import acsmart
@@ -304,7 +319,12 @@ def rodada_notebook(guarda: Path) -> dict:
         out["unidades"] = unid
     except Exception as e:
         out["erro"] = f"não consegui ler a central: {str(e)[:200]}"
-        _diario(f"ERRO {out['erro']}")
+        out["rede"] = _rede()  # vai só nos dados criptografados e no diário (não no registro público)
+        _diario(f"ERRO {out['erro']} | rede deste notebook: {out['rede'].get('ip')}")
+        for p in pedidos:  # 23/12: com a central fora, pedido velho também expira (não fica "novo" para sempre)
+            if p["id"] not in feitos and not p.get("tipo") and (datetime.now(timezone.utc) - datetime.fromisoformat(
+                    p["ts"])).total_seconds() / 60 > VALIDADE_PEDIDO_MIN:
+                feitos[p["id"]] = {"ok": False, "msg": "não foi feito: a central do ar não respondeu", "em": out["gerado"]}
     finally:
         c.sair()
     for k, v in feitos.items():
