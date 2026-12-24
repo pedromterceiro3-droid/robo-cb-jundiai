@@ -1,0 +1,564 @@
+"""Tópico de CONSUMOS (24/12): os gerentes postam a foto do medidor (água, energia, gás da cozinha e gás do ar).
+
+O robô descobre qual é o medidor, lê o número, mostra o consumo e pergunta. Só depois do toque em
+"✅ Registrar no Leankeep" ele baixa a atividade de leitura do dia, com o número e a foto.
+  /configurar_consumos        – dentro do tópico: liga
+  /configurar_consumos teste  – liga sem gravar nada no Leankeep
+  /consumos                   – o que já foi registrado hoje e o consumo dos últimos dias
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from datetime import date, datetime, timedelta
+from statistics import median
+
+from telegram import ForceReply, Update
+from telegram import InlineKeyboardButton as Bt
+from telegram import InlineKeyboardMarkup as Kb
+from telegram.constants import ParseMode
+from telegram.ext import CallbackQueryHandler, CommandHandler, ContextTypes
+
+B = None
+MEDS = [  # nome igual ao do config.toml ([[baixa_telegram.leituras]]), rótulo, tipo, unidade
+    ("Água (m³)", "💧 Água", "agua", "m³"),
+    ("Energia (kWh)", "⚡ Energia", "energia", "kWh"),
+    ("Gás cozinha (m³)", "🔥 Gás da cozinha", "gas", "m³"),
+    ("Gás ar cond. (m³)", "❄️ Gás do ar-condicionado", "gas", "m³"),
+]
+INFO = {m[0]: m for m in MEDS}
+# consumo normal por dia na tela da GIA (12 a 20/12); vale até o robô ter histórico próprio
+TIPICO = {"Água (m³)": 18, "Energia (kWh)": 990, "Gás cozinha (m³)": 118, "Gás ar cond. (m³)": 72}
+# última leitura na GIA (20/12): ponto de partida, se o robô não tiver nada mais novo
+GIA_DIA = "2026-12-20"
+GIA = {"Água (m³)": 28497.30, "Energia (kWh)": 1792498.74, "Gás cozinha (m³)": 222983.57, "Gás ar cond. (m³)": 80343.66}
+ORDEM_GIA = ["Energia (kWh)", "Gás cozinha (m³)", "Gás ar cond. (m³)", "Água (m³)"]  # ordem das colunas da GIA
+DIA_TABELA = "2026-11-27"  # data da tabela em [baixa_telegram.leitura_inicial]
+AGUA = "Água (m³)"
+VAZAMENTO = 0.5              # m³ com a loja fechada (do fechamento à abertura): acima disso, avisa
+_FILA = asyncio.Lock()       # uma foto por vez (o plano grátis do Gemini limita por minuto)
+_GRAVANDO = asyncio.Lock()   # uma baixa por vez (dois toques não registram em dobro)
+_LK_LIDO: dict = {}
+
+
+def setup(m):
+    global B
+    B = m
+
+
+def _arq():
+    return B.DADOS / "consumos.json"
+
+
+def _ler():
+    return B.ler(_arq(), {})
+
+
+def _gravar(d):
+    d["cartoes"] = dict(list((d.get("cartoes") or {}).items())[-40:])
+    d["pedidos"] = dict(list((d.get("pedidos") or {}).items())[-40:])
+    d["reg"] = dict(sorted((d.get("reg") or {}).items())[-120:])
+    B.gravar(_arq(), d)
+
+
+def no_topico(msg) -> bool:
+    c = B.CFG.get("cons_chat_id")
+    top = msg.message_thread_id if msg.is_topic_message else 0
+    return bool(c) and msg.chat.id == int(c) and int(B.CFG.get("cons_topico_id") or 0) == int(top or 0)
+
+
+def _gestor(uid) -> bool:
+    return str(uid) == str(B.CFG.get("gestor_chat_id"))
+
+
+# ------------------------------------------------------------------ leitura anterior
+def anterior(med):
+    """(valor, data 'AAAA-MM-DD' ou '') da última leitura conhecida."""
+    u = B.ag_ultima_leitura(med)
+    if med in GIA and str((u or {}).get("em") or "")[:10] < GIA_DIA:
+        return GIA[med], GIA_DIA
+    if not u or u.get("valor") is None:
+        return None, ""
+    v = u["valor"]
+    return (B._num_br(v) if isinstance(v, str) else float(v)), str(u.get("em") or DIA_TABELA)[:10]
+
+
+def _atualizar_do_leankeep():
+    """Quem baixou direto no app também conta: busca no Leankeep as leituras dos últimos 3 dias (1x a cada 3 h)."""
+    if B.MODO != "leankeep" or time.time() - _LK_LIDO.get("em", 0) < 3 * 3600:
+        return
+    _LK_LIDO["em"] = time.time()
+    h = datetime.now(B.FUSO).date()
+    if all(anterior(m)[1] >= (h - timedelta(days=1)).isoformat() for m in INFO):
+        return
+    import plano_bot
+    achou = {}
+    for a in B.LK.baixadas(h - timedelta(days=3), h, B.CFG.get("unidade")):
+        tid = a.tarefa_id or a.numero
+        for m in B.ag_medidores(a.plano or "", [tid], [B.legivel(a.descricao)]):
+            v = plano_bot._valor_medicao(B.LK.medicoes(tid))
+            quando = B._dt(a.realizada or a.data)
+            if v and quando:
+                achou.setdefault(m["nome"], []).append((quando, v))
+    d = B.ler(B.ARQ_AG, {})
+    for med, lst in achou.items():
+        quando, v = max(lst, key=lambda x: x[0])
+        ant, dia = anterior(med)
+        # número digitado errado no app (vírgula fora do lugar) não vira referência
+        if ant is not None and not (ant <= v <= ant + max(ant * 0.2, 5000)):
+            continue
+        if quando.date().isoformat() > dia:
+            d.setdefault("leituras", {})[med] = {"valor": v, "texto": B._fmt_br(v), "quem": "Leankeep",
+                                                 "em": quando.strftime("%Y-%m-%dT%H:%M")}
+    B.gravar(B.ARQ_AG, d)
+
+
+# ------------------------------------------------------------------ água: fechamento x abertura
+def _quando(c) -> datetime:
+    """Hora em que a FOTO foi postada (não a do toque no botão)."""
+    try:
+        return datetime.fromisoformat(c["quando"])
+    except Exception:
+        return datetime.now(B.FUSO)
+
+
+def fechamento(c) -> bool:
+    """24/12 (Pedro): até umas 6h a foto da água é do fechamento; de 6h30 em diante é da abertura."""
+    if c.get("med") != AGUA:
+        return False
+    if c.get("turno"):
+        return c["turno"] == "fech"
+    h = _quando(c)
+    m = h.hour * 60 + h.minute
+    return m < 6 * 60 + 15 or m >= 20 * 60
+
+
+def _dia_fech(c) -> str:
+    """O fechamento de madrugada é do dia anterior."""
+    h = _quando(c)
+    return (h.date() - timedelta(days=1 if h.hour < 15 else 0)).isoformat()
+
+
+def _noite(d, c):
+    """Consumo de água com a loja fechada: abertura de hoje menos o fechamento de ontem."""
+    f = (d.get("fech") or {}).get((_quando(c).date() - timedelta(days=1)).isoformat())
+    return round(c["valor"] - f["valor"], 2) if f and c.get("valor") is not None else None
+
+
+def _estranho(d, med, consumo, desde) -> str:
+    """Aviso se o consumo por dia estiver muito fora do normal deste medidor."""
+    if consumo is None:
+        return ""
+    if consumo < 0:
+        return "é MENOR que a última leitura"
+    h = datetime.now(B.FUSO).date()
+    hist = [r[med]["por_dia"] for k, r in (d.get("reg") or {}).items()
+            if k < h.isoformat() and med in r and r[med].get("por_dia")]
+    normal = median(hist[-15:]) if len(hist) >= 3 else TIPICO.get(med)
+    if normal and desde:
+        dias = max((h - date.fromisoformat(desde)).days, 1)
+        if consumo / dias > 3 * normal:
+            return "o consumo está bem acima do normal"
+    return ""
+
+
+# ------------------------------------------------------------------ que medidor é
+def _pela_legenda(txt):
+    t = f" {B.normalizar(txt or '').lower()} "
+    if re.search(r"\bcozinha\b", t):
+        return "Gás cozinha (m³)"
+    if re.search(r"\bar\b|\bac\b|condicionado|climatiz", t):
+        return "Gás ar cond. (m³)"
+    if re.search(r"\bagua\b|hidrometro", t):
+        return "Água (m³)"
+    if re.search(r"\benergia\b|\bluz\b|\benel\b|\bcpfl\b", t):
+        return "Energia (kWh)"
+    return None
+
+
+def identificar(j: dict | None, legenda: str):
+    """(medidor ou None, valor ou None). Os dois gases são parecidos: decide pelo número (perto da última leitura)."""
+    med = _pela_legenda(legenda)
+    m = re.search(r"\d{1,3}(?:\.\d{3})*,\d{2}\b", legenda or "")
+    digitado = B._num_br(m.group(0)) if m else None
+    lido = j if j and j.get("legivel") and j.get("tipo") != "outro" else None
+    if not med and j:
+        cands = [x[0] for x in MEDS if x[2] == j.get("tipo")]
+        if j.get("tipo") == "gas" and j.get("local") in ("cozinha", "ar"):  # etiqueta/marca do medidor
+            med = cands[0] if j["local"] == "cozinha" else cands[1]
+        elif len(cands) == 1:
+            med = cands[0]
+        elif cands:
+            boas = []
+            for c in cands:
+                ant = anterior(c)[0]
+                if digitado is not None:
+                    r = {"consumo": digitado - ant, "confere": 0 <= digitado - ant <= max(ant * .2, 5000)} if ant else None
+                else:
+                    r = B.VISAO.casar_leitura(lido, ant) if lido and ant is not None else None
+                if r and r.get("consumo") is not None and 0 <= r["consumo"] <= max((ant or 0) * .2, 5000):
+                    boas.append(c)
+            med = boas[0] if len(boas) == 1 else None
+    if digitado is not None:
+        return med, digitado
+    if not med or not lido:
+        return med, None
+    r = B.VISAO.casar_leitura(lido, anterior(med)[0])
+    return med, (r or {}).get("valor")
+
+
+# ------------------------------------------------------------------ cartão
+def _texto(d, c) -> str:
+    teste = "🧪 <b>TESTE</b> <i>(nada é gravado no Leankeep)</i>\n" if B.CFG.get("cons_teste") else ""
+    med = c.get("med")
+    if not med:
+        return teste + "📏 <b>De qual medidor é esta foto?</b>"
+    L = [INFO[med][1] + ((" · fechamento" if fechamento(c) else " · abertura") if med == AGUA else "")]
+    if c.get("valor") is None:
+        L.append(f"⚠️ O painel está mostrando <b>{B.esc(c['tela'])}</b>, e a leitura é em <b>kWh</b>. "
+                 "Mude para kWh e mande outra foto." if c.get("tela") else
+                 "Não consegui ler o número com certeza. Toque em 🔢 e digite, ou mande outra foto mais de perto.")
+    else:
+        L.append(f"Leitura: <b>{B._fmt_br(c['valor'])}</b> {INFO[med][3]}")
+        ant, dia = anterior(med)
+        if ant is not None:
+            cons = round(c["valor"] - ant, 2)
+            quando = f"{date.fromisoformat(dia):%d/%m}" if dia else "tabela inicial"
+            L.append(f"Consumo: <b>{B._fmt_br(cons)}</b> {INFO[med][3]} (desde {quando}: {B._fmt_br(ant)})")
+            e = _estranho(d, med, cons, dia)
+            if e:
+                L.append(f"⚠️ <b>Confira:</b> {e}.")
+        if med == AGUA and not fechamento(c):
+            n = _noite(d, c)
+            if n is not None:
+                L.append(f"Com a loja fechada: <b>{B._fmt_br(n)}</b> m³"
+                         + (" ⚠️ <b>possível vazamento ou torneira aberta</b>" if n > VAZAMENTO else
+                            " ⚠️ <b>menor que o fechamento: confira</b>" if n < 0 else ""))
+        ja = (d.get("fech") or {}).get(_dia_fech(c)) if fechamento(c) else (d.get("reg") or {}).get(datetime.now(B.FUSO).date().isoformat(), {}).get(med)
+        if ja:
+            L.append(f"ℹ️ Já registrada às {ja['hora']}: {B._fmt_br(ja['valor'])}.")
+        L += ["", "O número está igual ao do medidor?"]
+    return teste + "\n".join([f"<b>{L[0]}</b>"] + L[1:])
+
+
+def _kb(c, mid):
+    if not c.get("med"):
+        return _kb_meds(mid, voltar=False)
+    ls = []
+    if c.get("valor") is not None:
+        ls.append([Bt("✅ Confirmar fechamento" if fechamento(c) else "✅ Registrar no Leankeep", callback_data=f"cs|r|{mid}")])
+    if c["med"] == AGUA:
+        ls.append([Bt("☀️ É da abertura" if fechamento(c) else "🌙 É do fechamento", callback_data=f"cs|t|{mid}")])
+    ls.append([Bt("🔢 Corrigir número" if c.get("valor") is not None else "🔢 Digitar número", callback_data=f"cs|n|{mid}"),
+               Bt("🔄 É outro medidor", callback_data=f"cs|m|{mid}")])
+    ls.append([Bt("✖️ Ignorar esta foto", callback_data=f"cs|x|{mid}")])
+    return Kb(ls)
+
+
+def _kb_meds(mid, voltar=True):
+    ls = [[Bt(m[1], callback_data=f"cs|M|{mid}|{i}")] for i, m in enumerate(MEDS)]
+    ls.append([Bt("⬅️ Voltar", callback_data=f"cs|v|{mid}")] if voltar
+              else [Bt("✖️ Não é medidor", callback_data=f"cs|x|{mid}")])
+    return Kb(ls)
+
+
+async def _redesenhar(bot, d, mid):
+    c = d["cartoes"][str(mid)]
+    try:
+        await bot.edit_message_text(B.limpar_texto(_texto(d, c)), chat_id=c["chat"], message_id=int(mid),
+                                    parse_mode=ParseMode.HTML, reply_markup=_kb(c, mid))
+    except Exception as e:
+        B.log.info("Consumos: cartão não atualizado: %s", str(e)[:120])
+
+
+# ------------------------------------------------------------------ mensagens do tópico
+async def on_mensagem(update: Update, context) -> bool:
+    msg = update.effective_message
+    if not msg or not no_topico(msg):
+        return False
+    alvo = str(msg.reply_to_message.message_id) if msg.reply_to_message else None
+    ehfoto = bool(msg.photo) or bool(msg.document and (msg.document.mime_type or "").startswith("image/"))
+    if ehfoto:
+        ag = B.ler(B.ARQ_AG, {})
+        if alvo and (alvo in (ag.get("pend") or {}) or alvo in (ag.get("pedidos") or {})):
+            return False  # é a foto de um "Baixar no Leankeep" comum
+        asyncio.create_task(_foto(context.bot, msg))
+        return True
+    if msg.text and alvo:
+        return await _numero(context.bot, msg, alvo)
+    return False
+
+
+async def _foto(bot, msg):
+    try:
+        async with _FILA:
+            fid = msg.photo[-1].file_id if msg.photo else msg.document.file_id
+            legenda = msg.caption or ""
+            j = None
+            try:
+                await asyncio.wait_for(asyncio.to_thread(_atualizar_do_leankeep), 90)
+            except Exception as e:
+                B.log.warning("Consumos: não li as últimas leituras no Leankeep: %s", str(e)[:150])
+            if B.VISAO.disponivel():
+                f = await bot.get_file(fid)
+                j = await B.VISAO.qual_medidor(bytes(await f.download_as_bytearray()), legenda)
+            med, valor = identificar(j, legenda)
+            if j and j.get("tipo") == "outro" and not med:
+                await B.reagir(bot, msg, "🤔")
+                return  # não é medidor: não polui o tópico
+            c = {"chat": msg.chat.id, "foto": fid, "med": med,
+                 "quando": msg.date.astimezone(B.FUSO).isoformat(timespec="minutes"), "valor": valor, "de": msg.from_user.id if msg.from_user else 0,
+                 "tela": str((j or {}).get("tela_errada") or "")[:10]}
+            m = await B.enviar(bot, msg.chat.id, _texto(_ler(), c), reply_to_message_id=msg.message_id,
+                               message_thread_id=msg.message_thread_id if msg.is_topic_message else None)
+            if m is None:
+                return
+            d = _ler()
+            d.setdefault("cartoes", {})[str(m.message_id)] = c
+            _gravar(d)
+            await bot.edit_message_reply_markup(msg.chat.id, m.message_id, reply_markup=_kb(c, m.message_id))
+    except Exception:
+        B.log.exception("Consumos: foto não processada")
+
+
+async def _numero(bot, msg, alvo) -> bool:
+    d = _ler()
+    mid = (d.get("pedidos") or {}).get(alvo) or alvo
+    c = (d.get("cartoes") or {}).get(str(mid))
+    if not c:
+        return False
+    n = msg.text.strip().replace(" ", "")
+    if not B._RE_LEITURA.match(n):
+        await B.enviar(bot, msg.chat.id, "⚠️ Digite igual à tabela, com ponto no milhar e 2 casas depois da vírgula. "
+                                         "Ex.: <code>1.770.510,25</code>", reply_to_message_id=msg.message_id,
+                       message_thread_id=msg.message_thread_id if msg.is_topic_message else None)
+        return True
+    c["valor"], c["digitado"] = B._num_br(n), True
+    if alvo in (d.get("pedidos") or {}):
+        d["pedidos"].pop(alvo)
+        try:
+            await bot.delete_message(msg.chat.id, int(alvo))
+        except Exception:
+            pass
+    _gravar(d)
+    await B.reagir(bot, msg, "👍")
+    await _redesenhar(bot, d, mid)
+    return True
+
+
+# ------------------------------------------------------------------ botões
+async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    p = q.data.split("|")
+    acao, mid = p[1], p[2]
+    d = _ler()
+    c = (d.get("cartoes") or {}).get(mid)
+    if not c:
+        await q.answer("Este cartão já foi resolvido. Se precisar, mande a foto de novo.", show_alert=True)
+        return
+    if acao == "m":
+        await q.answer()
+        await q.edit_message_reply_markup(_kb_meds(mid))
+    elif acao == "v":
+        await q.answer()
+        await q.edit_message_reply_markup(_kb(c, mid))
+    elif acao == "M":
+        c["med"] = MEDS[int(p[3])][0]
+        _gravar(d)
+        await q.answer(INFO[c["med"]][1])
+        await _redesenhar(context.bot, d, mid)
+    elif acao == "t":
+        c["turno"] = "abre" if fechamento(c) else "fech"
+        _gravar(d)
+        await q.answer("Fechamento" if c["turno"] == "fech" else "Abertura")
+        await _redesenhar(context.bot, d, mid)
+    elif acao == "x":
+        d["cartoes"].pop(mid)
+        _gravar(d)
+        await q.answer("Foto ignorada")
+        await q.edit_message_text("✖️ Foto ignorada. Nada foi registrado.")
+    elif acao == "n":
+        await q.answer()
+        m = await context.bot.send_message(
+            c["chat"], f"🔢 {B._mencao_usuario(q.from_user)}, digite a leitura <b>respondendo esta mensagem</b>.\n"
+                       "Ex.: <code>1.770.510,25</code>", parse_mode=ParseMode.HTML, reply_to_message_id=int(mid),
+            message_thread_id=q.message.message_thread_id if q.message.is_topic_message else None,
+            reply_markup=ForceReply(selective=True, input_field_placeholder="Ex.: 1.770.510,25"))
+        d.setdefault("pedidos", {})[str(m.message_id)] = mid
+        _gravar(d)
+    elif acao == "r":
+        await _registrar(q, context, mid)
+
+
+async def _registrar(q, context, mid):
+    c = (_ler().get("cartoes") or {}).get(mid)
+    if not c or not c.get("med") or c.get("valor") is None:
+        await q.answer("Falta o medidor ou o número.", show_alert=True)
+        return
+    ant, dia = anterior(c["med"])
+    if ant is not None and c["valor"] < ant and not _gestor(q.from_user.id):
+        await q.answer(f"O número é MENOR que a última leitura ({B._fmt_br(ant)}). Corrija o número. "
+                       "Se a leitura antiga é que está errada, só o gestor pode confirmar.", show_alert=True)
+        return
+    if fechamento(c):  # fechamento da água: fica só no robô (a atividade do Leankeep é a da manhã)
+        d = _ler()
+        teste = bool(B.CFG.get("cons_teste"))
+        if not teste:
+            d.setdefault("fech", {})[_dia_fech(c)] = {"valor": c["valor"], "hora": f"{_quando(c):%H:%M}",
+                                                      "quem": q.from_user.first_name}
+            d["fech"] = dict(sorted(d["fech"].items())[-120:])
+        d["cartoes"].pop(mid, None)
+        _gravar(d)
+        await q.answer("Fechamento confirmado")
+        await q.edit_message_text(B.limpar_texto(
+            f"<b>💧 Água, fechamento de {date.fromisoformat(_dia_fech(c)):%d/%m}: {B._fmt_br(c['valor'])}</b> m³\n"
+            + ("Teste: não guardei nada." if teste else
+               "Guardada no robô. De manhã eu comparo com a abertura para ver o consumo com a loja fechada.")),
+            parse_mode=ParseMode.HTML)
+        return
+    if _GRAVANDO.locked():
+        await q.answer("Estou registrando outra leitura. Toque de novo em alguns segundos.", show_alert=True)
+        return
+    async with _GRAVANDO:
+        if mid not in (_ler().get("cartoes") or {}):
+            await q.answer("Já registrei ✅")
+            return
+        teste = bool(B.CFG.get("cons_teste"))
+        await q.answer("Registrando…")
+        med, valor, agora = c["med"], c["valor"], datetime.now(B.FUSO)
+        info, situ = INFO[med], ""
+        try:
+            await q.edit_message_text(B.limpar_texto(_texto(_ler(), c).split("\n\n")[0] + "\n\n⏳ Registrando no Leankeep…"),
+                                      parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        try:
+            if B.MODO != "leankeep":
+                raise RuntimeError("estou sem acesso ao Leankeep agora")
+            tarefa = None
+            for g in await B._ag_pendentes(None):
+                for m in B.ag_medidores(g["plano"], g["ids"], g["desc"]):
+                    if m["nome"] == med:
+                        tarefa = m["tarefa"]
+            if not tarefa:
+                situ = "sem_atividade"
+            elif teste:
+                situ = "teste"
+            else:
+                f = await context.bot.get_file(c["foto"])
+                foto = bytes(await f.download_as_bytearray())
+                uni = int(B.ag_cfg().get("unidade_id", 57896))
+                ex = await asyncio.to_thread(B._ag_executor, q.from_user.id, uni)
+                obs = f"Leitura {med}: {B._fmt_br(valor)} | Registrada pelo Telegram por {q.from_user.full_name}"
+                res = await asyncio.wait_for(asyncio.to_thread(
+                    B.LK.baixar, [tarefa], uni, agora.replace(tzinfo=None), [(ex, None)], obs, [],
+                    {str(tarefa): valor}, {str(tarefa): obs}, {str(tarefa): [foto]}), 240)
+                situ = "ja" if res.get("ja_baixadas") else ("ok" if res.get("fotos") else "sem_foto")
+        except Exception as e:
+            B.log.exception("Consumos: registro falhou")
+            d = _ler()
+            await _redesenhar(context.bot, d, mid)
+            await B.enviar(context.bot, c["chat"],
+                           f"⚠️ Não consegui registrar <b>{info[1]}</b> no Leankeep. Confira no app antes de tocar de novo.\n"
+                           f"<i>{B.esc(str(e)[:200] or type(e).__name__)}</i>",
+                           message_thread_id=q.message.message_thread_id if q.message.is_topic_message else None)
+            return
+        cons = round(valor - ant, 2) if ant is not None else None
+        linha = f"<b>{info[1]}: {B._fmt_br(valor)}</b> {info[3]}" + (f" · consumo {B._fmt_br(cons)}" if cons is not None else "")
+        fim = {"ok": f"✅ Registrada no Leankeep às {agora:%H:%M} por {B.esc(q.from_user.first_name)}, com a foto.",
+               "sem_foto": f"✅ Registrada no Leankeep às {agora:%H:%M} por {B.esc(q.from_user.first_name)}. "
+                           "⚠️ A foto não subiu: anexe pelo app.",
+               "ja": "ℹ️ Essa atividade já estava baixada no Leankeep. Não mudei nada lá.",
+               "sem_atividade": "ℹ️ Não achei essa leitura pendente hoje no Leankeep (pode já ter sido baixada). "
+                                "Guardei o número só aqui no robô.",
+               "teste": "🧪 Teste: achei a atividade de hoje no Leankeep, mas não gravei nada."}[situ]
+        if teste and situ == "sem_atividade":
+            fim = "🧪 Teste: não achei essa leitura pendente hoje no Leankeep (pode já ter sido baixada). Não gravei nada."
+        d = _ler()
+        d["cartoes"].pop(mid, None)
+        completo = False
+        if not (teste or situ == "ja"):
+            hoje = d.setdefault("reg", {}).setdefault(agora.date().isoformat(), {})
+            antes = len(hoje)
+            dias = max((agora.date() - date.fromisoformat(dia)).days, 1) if dia else None
+            velho = hoje.get(med) or {}  # 2ª leitura no mesmo dia: soma ao consumo do dia, não zera
+            if velho.get("consumo") is not None and cons is not None:
+                cons = round(cons + velho["consumo"], 2)
+                dias = round(velho["consumo"] / velho["por_dia"]) if velho.get("por_dia") else dias
+            hoje[med] = {"valor": valor, "consumo": cons, "hora": f"{agora:%H:%M}", "quem": q.from_user.first_name,
+                         "lk": situ in ("ok", "sem_foto") or bool(velho.get("lk")),
+                         "por_dia": round(cons / dias, 2) if cons is not None and cons >= 0 and dias else None}
+            completo = antes < len(MEDS) == len(hoje)
+            a = B.ler(B.ARQ_AG, {})
+            a.setdefault("leituras", {})[med] = {"valor": valor, "texto": B._fmt_br(valor), "quem": q.from_user.full_name,
+                                                 "em": agora.isoformat(timespec="minutes")}
+            B.gravar(B.ARQ_AG, a)
+        _gravar(d)
+        try:
+            await q.edit_message_text(B.limpar_texto(linha + "\n" + fim), parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        if completo:
+            await B.enviar(context.bot, c["chat"], resumo(d),
+                           message_thread_id=q.message.message_thread_id if q.message.is_topic_message else None)
+
+
+# ------------------------------------------------------------------ resumo e comandos
+def resumo(d) -> str:
+    h = datetime.now(B.FUSO).date()
+    reg = d.get("reg") or {}
+    hoje = reg.get(h.isoformat(), {})
+    n = len(hoje)
+    L = [f"📏 <b>Leituras de hoje ({h:%d/%m})</b>: " + ("completas ✅" if n == len(MEDS) else f"{n} de {len(MEDS)}"), ""]
+    for nome, rot, _, un in MEDS:
+        r = hoje.get(nome)
+        if not r:
+            L.append(f"{rot}: <b>falta</b> ❗")
+            continue
+        L.append(f"{rot}: <b>{B._fmt_br(r['valor'])}</b>"
+                 + (f" · consumo {B._fmt_br(r['consumo'])} {un}" if r.get("consumo") is not None else "")
+                 + ("" if r.get("lk") else " · <i>só no robô</i>"))
+        if nome == AGUA:
+            f = (d.get("fech") or {}).get((h - timedelta(days=1)).isoformat())
+            if f:
+                n = round(r["valor"] - f["valor"], 2)
+                L.append(f"   com a loja fechada: <b>{B._fmt_br(n)}</b> m³" + (" ⚠️ possível vazamento" if n > VAZAMENTO else ""))
+        ult = [reg[k][nome]["por_dia"] for k in sorted(reg) if k < h.isoformat() and nome in reg[k] and reg[k][nome].get("por_dia")][-7:]
+        if len(ult) >= 3:
+            L.append(f"   <i>média recente: {B._fmt_br(sum(ult) / len(ult))} {un} por dia</i>")
+    if n == len(MEDS):  # na ordem das colunas da GIA; tocar no número copia
+        L += ["", "<b>Para lançar na GIA</b> (toque para copiar):"]
+        L += [f"{INFO[m][1].split(' ', 1)[1]}: <code>{B._fmt_br(hoje[m]['valor'])}</code>" for m in ORDEM_GIA]
+    return "\n".join(L)
+
+
+async def cmd_consumos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    m = update.effective_message
+    if not (_gestor(update.effective_user.id) or no_topico(m)):
+        return
+    await m.reply_text(B.limpar_texto(resumo(_ler())), parse_mode=ParseMode.HTML)
+
+
+async def cmd_configurar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    m = update.effective_message
+    if update.effective_chat.type == "private":
+        await m.reply_text("Envie este comando DENTRO do tópico de consumos do grupo.")
+        return
+    if not _gestor(update.effective_user.id):
+        await m.reply_text("Só o gestor pode configurar o tópico de consumos.")
+        return
+    teste = bool(context.args) and B.normalizar(context.args[0]).upper().startswith("TEST")
+    B.salvar_ajuste(cons_chat_id=m.chat.id, cons_topico_id=m.message_thread_id if m.is_topic_message else 0, cons_teste=teste)
+    await m.reply_text(
+        ("🧪 Modo TESTE ligado: leio as fotos, mas não gravo nada no Leankeep.\nPara valer: /configurar_consumos" if teste else
+         "✅ Pronto! Este é o tópico de consumos.") +
+        "\n\nMandem a foto de cada medidor: água, energia, gás da cozinha e gás do ar.\n"
+        "Água: uma foto no fechamento e outra na abertura (a partir de 6h30).\n"
+        "Eu leio o número e pergunto. Só registro no Leankeep depois do toque em ✅.")
+
+
+def registrar_handlers(app):
+    app.add_handler(CommandHandler("configurar_consumos", cmd_configurar))
+    app.add_handler(CommandHandler("consumos", cmd_consumos))
+    app.add_handler(CallbackQueryHandler(botao, pattern=r"^cs\|"))

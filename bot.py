@@ -40,6 +40,7 @@ import menu_bot as MENU
 import todo as TODO
 import acsmart as ACS
 import visao as VISAO
+import consumos as CONSUMOS
 from tagme import Tagme
 
 PASTA = Path(__file__).parent
@@ -3590,6 +3591,11 @@ async def mensagem_grupo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await avisar_mencao(update, context)
     except Exception:
         log.exception("Erro ao verificar menção")
+    try:
+        if await CONSUMOS.on_mensagem(update, context):
+            return  # 24/12: foto de medidor no tópico de consumos
+    except Exception:
+        log.exception("Erro no tópico de consumos")
     try:
         if await BAR.on_mensagem(update, context):
             return  # mensagem do grupo do bar
@@ -7192,6 +7198,8 @@ def montar_app(token: str) -> Application:
     PLANO.registrar_handlers(app)
     BATIDAO.setup(_sys.modules[__name__])
     BATIDAO.registrar_handlers(app)
+    CONSUMOS.setup(_sys.modules[__name__])
+    CONSUMOS.registrar_handlers(app)
     TODO.setup(_sys.modules[__name__])
     TODO.registrar_handlers(app)
     ACS.setup(_sys.modules[__name__])

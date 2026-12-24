@@ -4,6 +4,7 @@ O notebook manda os dados do ar, da Tagme e do iFood. Se os dados pararem:
   • com 6 min: inicia outra rodada "Local" (o outro notebook pode assumir);
   • com 12 min: se a rodada antiga ficou presa num notebook travado, encerra ela e inicia outra;
   • com 10 min: avisa o gestor, dizendo onde parece estar o problema. Quando voltar, avisa de novo.
+  • 23/12: se o notebook entrega mas NÃO alcança a central do ar por 4 min, passa a rodada para o outro.
 Precisa de "actions: write" no robo.yml.
 """
 from __future__ import annotations
@@ -85,6 +86,58 @@ def agir(idade: float, st: dict) -> tuple[str, str]:
     return fez or "já há uma rodada na fila", diag
 
 
+SEM_CENTRAL_MIN, TROCAS = 4, 3
+
+
+def passar_a_vez() -> str:
+    """Põe outra rodada na fila e encerra a atual: o outro notebook, que está livre, pega a próxima."""
+    rs = rodadas()
+    andando = [r for r in rs if r["status"] == "in_progress"]
+    if not andando:
+        return "não havia rodada em andamento"
+    if not any(r["status"] in ("queued", "pending", "waiting", "requested") for r in rs):
+        r = _api("POST", "/workflows/local.yml/dispatches", json={"ref": "main"})
+        if r.status_code >= 300:  # sem próxima garantida, não encerra a atual (Tagme e iFood dependem dela)
+            return f"não consegui iniciar outra rodada ({r.status_code})"
+    r = _api("POST", f"/runs/{andando[0]['id']}/cancel")
+    return "passei a rodada adiante" if r.status_code < 300 else f"não consegui encerrar a rodada ({r.status_code})"
+
+
+async def tick_central(bot, B):
+    """Dados chegando, mas sem a central do ar: troca de notebook (até 3 vezes; depois só de hora em hora)."""
+    arq = B.DADOS / "vigia_central.json"
+    st = B.ler(arq, {})
+    ac = ((_CACHE.baixar(max_idade_seg=25) if _CACHE else {}) or {}).get("ac") or {}
+    gestor = B.CFG.get("gestor_chat_id")
+    if "ler a central" not in str(ac.get("erro") or ""):
+        if ac.get("unidades") and st:
+            if st.get("avisado") and gestor:
+                await B.enviar(bot, gestor, "✅ <b>A leitura do ar voltou.</b>")
+            B.gravar(arq, {})
+        return
+    agora = time.time()
+    st.setdefault("desde", agora)
+    nome = (ac.get("rede") or {}).get("nome") or "?"
+    if nome not in st.setdefault("notebooks", []):
+        st["notebooks"].append(nome)
+    espera = 6 * 60 if st.get("n", 0) < TROCAS else 60 * 60
+    if st.get("n", 0) >= TROCAS and agora - st["agiu"] >= 5 * 60 and not st.get("avisado") and gestor:
+        st["avisado"] = True
+        await B.enviar(bot, gestor,
+                       f"⚠️ <b>Central do ar sem resposta há {int((agora - st['desde']) // 60)} min</b>\n"
+                       f"• Notebooks que tentaram: {B.esc(', '.join(st['notebooks']))}.\n"
+                       "• O robô não está ligando nem desligando o ar: <b>façam na mão</b>.\n"
+                       "• Confiram se o notebook está na rede da loja e se a central está ligada, com o cabo de rede.")
+    if agora - st["desde"] >= SEM_CENTRAL_MIN * 60 and agora - st.get("agiu", 0) >= espera:
+        st["agiu"], st["n"] = agora, st.get("n", 0) + 1
+        try:
+            fez = await asyncio.to_thread(passar_a_vez)
+        except Exception as e:
+            fez = f"falhou: {str(e)[:100]}"
+        log.warning("Vigia: %s não alcança a central do ar; %s", nome, fez)
+    B.gravar(arq, st)
+
+
 async def tick(bot, B):
     arq = B.DADOS / "vigia_notebook.json"
     st = B.ler(arq, {})
@@ -99,6 +152,10 @@ async def tick(bot, B):
             await B.enviar(bot, gestor, f"✅ <b>Os dados da loja voltaram</b> (ar, Tagme e iFood). Ficaram parados ~{m} min.")
         if st:
             B.gravar(arq, {})
+        try:
+            await tick_central(bot, B)
+        except Exception as e:
+            log.warning("Vigia da central: %s", str(e)[:150])
         return
     st.setdefault("desde", agora - idade * 60)
     # 3 primeiras tentativas a cada ~6 min; depois a cada 30 min (loja fechada, notebooks desligados)

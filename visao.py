@@ -25,7 +25,7 @@ API = "https://generativelanguage.googleapis.com/v1beta/models/{m}:generateConte
 _EXTRA = [m.strip() for m in (os.getenv("GEMINI_MODELO") or "").split(",") if m.strip()]
 LITE = ["gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
 FLASH = ["gemini-flash-latest"]
-TAGS_FORTES = {"relogio", "conclusao"}
+TAGS_FORTES = {"relogio", "conclusao", "medidor"}
 MODELOS = _EXTRA + LITE + FLASH  # (só para exibir no /gemini_uso)
 _MODELO_OK: list[str] = []
 _PAUSA_ATE = [0.0]           # pausa geral (chave recusada)
@@ -253,15 +253,6 @@ def diferenca_hora(hora: str | None, am_pm: str | None, postada) -> int | None:
 
 
 # ------------------------------------------------------------------ medidores (água / gás / energia)
-P_MEDIDOR = (
-    "A foto deveria mostrar um medidor (hidrômetro de água, medidor de gás ou de energia) chamado \"{nome}\". "
-    "Leia o número do mostrador (contador), sem adivinhar dígitos. Separe os dígitos INTEIROS (normalmente "
-    "pretos/brancos, ou antes da vírgula) dos dígitos DECIMAIS (normalmente vermelhos, ou depois da vírgula). "
-    "Se um rolete estiver entre dois números, use o MENOR. JSON: {{\"tem_medidor\": true/false, "
-    "\"legivel\": true/false, \"inteiros\": \"só dígitos\"|null, \"decimais\": \"só dígitos\"|null, "
-    "\"certeza\": \"alta\"|\"media\"|\"baixa\"}}.")
-
-
 def _candidatos(inteiros: str, decimais: str) -> list[float]:
     inteiros = re.sub(r"\D", "", inteiros or "")
     decimais = re.sub(r"\D", "", decimais or "")
@@ -279,9 +270,62 @@ def _candidatos(inteiros: str, decimais: str) -> list[float]:
 async def ler_medidor(foto: bytes, nome: str, anterior: float | None = None) -> dict | None:
     """{'valor': float, 'consumo': float|None, 'certeza', 'confere': bool}.
     Com a leitura anterior, escolhe a interpretação que dá consumo positivo e mais plausível."""
-    j = await perguntar(foto, P_MEDIDOR.format(nome=nome), tag="medidor")
-    if not j or not j.get("tem_medidor") or not j.get("legivel"):
+    j = await qual_medidor(foto, nome)
+    if not j or j.get("tipo") == "outro" or not j.get("legivel"):
         return None
+    return casar_leitura(j, anterior)
+
+
+# 24/12: escrito a partir das fotos reais dos 4 medidores da loja
+P_QUAL_MEDIDOR = """A foto deveria mostrar UM dos 4 medidores de consumo de um restaurante. {legenda}
+1) GÁS DA COZINHA: medidor Itron G25, etiqueta "REGISTRO COZINHA", muitas vezes atrás de uma grade amarela.
+   Visor de roletes: 6 dígitos em fundo preto, vírgula, 2 dígitos em fundo vermelho. A grade pode cobrir parte de um dígito.
+2) GÁS DO AR-CONDICIONADO: medidor LAO G10, etiqueta "GAS ARCONDICIONADO".
+   Visor de roletes: 6 dígitos em fundo preto (o primeiro costuma ser 0), vírgula, 2 dígitos em fundo vermelho.
+3) ENERGIA: painel digital Schneider EasyLogic com números vermelhos em TRÊS LINHAS. As três linhas formam UM número só.
+   Copie cada linha exatamente como está, com o ponto. Exemplo: ["12","3456","7.890"].
+   Uma setinha vermelha acesa embaixo do visor mostra a grandeza: kWh, kVAh ou kVARh.
+4) ÁGUA: hidrômetro azul redondo Accell. Visor de roletes: 5 dígitos pretos e 1 dígito VERMELHO (decimal), depois "m³".
+   Ignore os dois relógios de ponteiro.
+Regras: leia dígito por dígito, sem adivinhar. Rolete parado entre dois números: use o que está SAINDO (o menor;
+entre 9 e 0, use 9). Ignore número de série, código de barras, Qmax, Qmin, Pmax, temperatura, data e hora.
+Se um dígito estiver coberto ou borrado e não der para ter certeza, legivel = false.
+JSON: {{"tipo": "agua"|"energia"|"gas"|"outro", "local": "cozinha"|"ar"|null (só para gás, pela etiqueta ou marca),
+"legivel": true/false, "inteiros": "só dígitos pretos"|null, "decimais": "só dígitos vermelhos"|null,
+"linhas": ["linha 1","linha 2","linha 3"]|null (só para energia), "grandeza": "kWh"|"kVAh"|"kVARh"|null (só energia),
+"certeza": "alta"|"media"|"baixa"}}."""
+
+
+def _juntar_linhas(j: dict) -> dict:
+    """Painel de energia: 17 / 9552 / 9.158 = 1795529,158. As linhas de baixo têm sempre 4 dígitos."""
+    if j.get("tipo") != "energia" or not isinstance(j.get("linhas"), list):
+        return j
+    ls = [re.sub(r"[^0-9.]", "", str(x or "").replace(",", ".")) for x in j["linhas"]]
+    while ls and not ls[0]:
+        ls.pop(0)
+    if not ls or any(not x for x in ls):
+        return j
+    for i in range(1, len(ls)):
+        ls[i] = "0" * (4 - len(ls[i].replace(".", ""))) + ls[i]
+    inteiros, _, dec = "".join(ls).partition(".")
+    return dict(j, inteiros=inteiros, decimais=dec.replace(".", "") or None)
+
+
+async def qual_medidor(foto: bytes, legenda: str = "") -> dict | None:
+    """24/12 (tópico de consumos): que medidor é e que número aparece. None = o Gemini não respondeu."""
+    leg = f"Quem mandou escreveu: \"{re.sub(r'[^0-9A-Za-zÀ-ÿ .,/()-]', ' ', legenda)[:150]}\"." if legenda else ""
+    j = await perguntar(foto, P_QUAL_MEDIDOR.format(legenda=leg), tag="medidor")
+    if not j:
+        return None
+    j = _juntar_linhas(j)
+    g = str(j.get("grandeza") or "").lower()
+    if j.get("tipo") == "energia" and g and g != "kwh":  # painel em outra tela: o número não serve
+        j.update(legivel=False, tela_errada=j["grandeza"])
+    return j
+
+
+def casar_leitura(j: dict, anterior: float | None) -> dict | None:
+    """Escolhe a interpretação do número que combina com a leitura anterior."""
     cands = _candidatos(j.get("inteiros"), j.get("decimais"))
     if not cands:
         return None

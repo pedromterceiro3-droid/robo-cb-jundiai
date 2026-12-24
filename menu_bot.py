@@ -69,6 +69,7 @@ SECOES = {
     "fin": ("💼 Financeiro / Planilhas", [
         ("plano_manutencao", "📑 Plano de manutenção", None, False),
         ("testar_leituras", "📏 Consumo água/energia", "De qual mês? (número, ex.: 11) – ou sem complemento = mês passado", True),
+        ("consumos", "💧 Leituras de hoje (água, energia, gás)", None, False),
         ("nfstock", "🧾 Análise NF stock", None, False),
         ("todo", "✅ TO DO", None, False),
         ("todo_link", "🔗 Link do TO DO", None, False),
@@ -83,6 +84,7 @@ NO_GRUPO = [
     ("/configurar_keepbot", "tópico do Keepbot"),
     ("/configurar_ocorrencias", "tópico das ocorrências"),
     ("/configurar_conclusoes", "tópico das fotos de ocorrências resolvidas"),
+    ("/configurar_consumos", "tópico de consumos (fotos dos medidores; com a palavra teste, não grava no Leankeep)"),
     ("/configurar_fechamento", "tópico do fechamento (fotos do relógio)"),
     ("/configurar_fila", "tópico da fila de espera"),
     ("/configurar_reservas", "tópico das reservas"),
