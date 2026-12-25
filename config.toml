@@ -437,7 +437,7 @@ avisar_gestor_apos_min = 240   # se depois de 4h ainda estiver pendente, avisa v
 # ------------------------------------------------------------
 [bar]
 ativo = true
-marcar = ["@juliaRafaela", "@luizFelipe"]
+marcar = ["@juliaRafaela", "@luizFelipe", "Ana Crivellaro"]
 silencio = ["01:30", "09:00"]      # nada é enviado nesse intervalo; o que cair nele sai às 09:00
 resumo_noite = "01:20"             # resumo das rotinas diárias no seu privado
 min_caracteres_texto = 40          # texto (sem foto) com menos que isso não conta como entrega
@@ -525,7 +525,7 @@ prazo = "18:00"
 id = "flv"
 nome = "Planilha de higienização de hortifruti (11.3)"
 nome_curto = "Higienização FLV"
-marcar = ["@AnaCarolinaMtz", "Sanla Torres"]
+marcar = ["Sanla Torres"]
 marcar_no_lembrete = true   # time da nutrição (no lugar dos gerentes do bar)
 tipo = "diaria"
 topico = "limpeza"
@@ -547,7 +547,7 @@ prazo = "23:59"
 id = "porcionamento_semana"
 nome = "Auditoria de porcionamentos (11.1)"
 nome_curto = "Auditoria de porções"
-marcar = ["@AnaCarolinaMtz", "Sanla Torres"]
+marcar = ["Sanla Torres"]
 marcar_no_lembrete = true   # feita pela nutrição (no lugar dos gerentes do bar)
 tipo = "semanal"
 topico = "porcionamento"

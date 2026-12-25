@@ -312,10 +312,11 @@ async def _redesenhar(bot, d, mid):
 async def on_mensagem(update: Update, context) -> bool:
     msg = update.effective_message
     # 24/12: comando COPIADO com letra de código chega como texto comum e o Telegram não o trata como comando
-    cmd = re.match(r"/(configurar_consumos|consumos)(?:@\w+)?\b\s*(.*)", (msg.text or "").strip(), re.S) if msg else None
+    cmd = re.match(r"/(configurar_consumos|consumos_semana|consumos)(?:@\w+)?\b\s*(.*)", (msg.text or "").strip(), re.S) if msg else None
     if cmd:
         context.args = cmd.group(2).split()
-        await (cmd_configurar if cmd.group(1) == "configurar_consumos" else cmd_consumos)(update, context)
+        await {"configurar_consumos": cmd_configurar, "consumos_semana": B.CONS_GIA.cmd_semana}.get(
+            cmd.group(1), cmd_consumos)(update, context)
         return True
     if not msg or not no_topico(msg):
         return False
@@ -345,6 +346,8 @@ async def _foto(bot, msg):
             if B.VISAO.disponivel():
                 f = await bot.get_file(fid)
                 dados = bytes(await f.download_as_bytearray())
+                if B.CONS_GIA.parece_print(msg) and await B.CONS_GIA.ler_print(bot, msg, dados):
+                    return  # 25/12: print da tela da GIA
                 j = await B.VISAO.qual_medidor(dados, legenda)
             med, valor = identificar(j, legenda)
             lido2 = None

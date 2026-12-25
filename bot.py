@@ -41,6 +41,7 @@ import todo as TODO
 import acsmart as ACS
 import visao as VISAO
 import consumos as CONSUMOS
+import consumos_gia as CONS_GIA
 from tagme import Tagme
 
 PASTA = Path(__file__).parent
@@ -941,6 +942,8 @@ def envios_diarios():
     if rel_sem_cfg().get("ativo", True) and MODO == "leankeep":
         dia_txt, hora_txt = str(rel_sem_cfg().get("quando", "seg 07:30")).split()
         lst.append(("relatorio_semanal", relatorio_semanal_job, hora(hora_txt), ((DIAS[dia_txt] + 1) % 7,), 24))
+    if CFG.get("cons_chat_id") and MODO == "leankeep":  # 25/12: consumos Leankeep x GIA, toda segunda
+        lst.append(("consumos_semana", CONS_GIA.job, hora("10:00"), ((DIAS["seg"] + 1) % 7,), 24))
     if sem_cfg().get("ativo", True):
         dia_txt, hora_txt = str(sem_cfg().get("quando", "seg 08:00")).split()
         lst.append(("resumo_semanal", enviar_semanal, hora(hora_txt), ((DIAS[dia_txt] + 1) % 7,), 36))
@@ -985,7 +988,8 @@ async def recuperar_envios(context: ContextTypes.DEFAULT_TYPE):
 
 NOMES_ENVIO = {"resumo": "resumo do Leankeep", "lista_ocorrencias": "lista de pendências de ocorrências",
                "tagme_reservas": "reservas da Tagme", "lembrete_relogio": "lembrete dos relógios",
-               "resumo_semanal": "resumo semanal"}
+               "resumo_semanal": "resumo semanal",
+               "consumos_semana": "consumos da semana (Leankeep x GIA)"}
 
 # =====================================================================
 #  OCORRÊNCIAS: fotos/mensagens postadas num tópico viram pendências
@@ -7187,6 +7191,8 @@ def montar_app(token: str) -> Application:
     BATIDAO.registrar_handlers(app)
     CONSUMOS.setup(_sys.modules[__name__])
     CONSUMOS.registrar_handlers(app)
+    CONS_GIA.setup(_sys.modules[__name__])
+    CONS_GIA.registrar_handlers(app)
     TODO.setup(_sys.modules[__name__])
     TODO.registrar_handlers(app)
     ACS.setup(_sys.modules[__name__])
