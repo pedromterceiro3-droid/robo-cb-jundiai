@@ -190,11 +190,36 @@ class Central:
                 "agenda": str(v("schedule")).upper() == "ON", "tipo": v("dmodel"),
                 "lp_oper": (a.get("oper") or {}).get("lp_id"),
                 "lp_alvo": (a.get("ac_settemp") or {}).get("lp_id"),
+                "lp_vent": (a.get("ac_fanspeed") or {}).get("lp_id"),
                 # 23/12: travas/limites de temperatura (para entender ajuste que a central não aceita)
                 "travas": {k: x.get("lp_value") for k, x in a.items()
                            if any(t in str(k).lower() for t in ("lock", "limit", "min", "max", "upper", "lower"))},
             })
         return saida
+
+    def velocidades(self) -> list[str]:
+        """24/12: nomes das velocidades do ventilador que a PRÓPRIA tela da central usa (só lê os scripts dela)."""
+        from urllib.parse import urljoin
+        r = self.c.get("/", follow_redirects=True)
+        base = f"https://{ip()}/"
+        achou = set()
+        refs = [x for x in re.findall(r"""src=["']([^"'#?]+\.js)""", r.text, re.I) if x.lstrip("/").startswith("src/")]
+        import time
+        fim = time.time() + 90  # não segura a rodada
+        for ref in list(dict.fromkeys(refs))[:200]:
+            if time.time() > fim:
+                break
+            url = urljoin(base, ref)
+            if not url.startswith(base):
+                continue
+            try:
+                t = self.c.get(url).text
+            except Exception:
+                continue
+            for m in re.finditer(r"fan_?speed", t, re.I):
+                trecho = t[max(0, m.start() - 500):m.end() + 500]
+                achou |= {x.upper() for x in re.findall(r"""["']([A-Za-z_]{3,12})["']""", trecho)} & set(VELOCIDADES)
+        return [v for v in VELOCIDADES if v in achou]
 
     def definir(self, lp_ids: list[int], valor: str):
         """Grava um valor (ex.: temperatura de ajuste "24") nos pontos, como a tela da central faz."""
@@ -217,6 +242,8 @@ class Central:
 
 
 TIPO_INTERNA = 262144
+# velocidades do ventilador, da mais forte para a mais fraca (AUTO = o aparelho decide)
+VELOCIDADES = ["POWER", "SUPER_HIGH", "SUPERHIGH", "HIGH", "MID", "MED", "MIDDLE", "LOW", "SLOW", "AUTO"]
 CHAVE_TELA = "W03Cv48tslpT1C0iH37a134C6Y01E"  # chave pública que a própria tela da central usa
 
 

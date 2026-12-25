@@ -135,15 +135,20 @@ def _garantir_ramo():
                                      "sha": base.json()["object"]["sha"]}).raise_for_status()
 
 
-def novo_pedido(ligar: bool, unidades: list[dict], origem: str, temp: float | None = None) -> dict:
+def novo_pedido(ligar: bool, unidades: list[dict], origem: str, temp: float | None = None,
+                vent: str | None = None) -> dict:
     """Grava um pedido (nuvem). unidades: [{"id","nome","lp_oper","lp_alvo"}]. temp = mudar o ajuste
-    (aí "ligar" é ignorado). Devolve o pedido."""
+    (aí "ligar" é ignorado). vent = velocidade do ventilador ("MAX" ou o nome da central); pode ir junto
+    com temp. Devolve o pedido."""
     p = {"id": uuid.uuid4().hex[:12], "ts": datetime.now(timezone.utc).isoformat(), "ligar": bool(ligar),
-         "alvos": [{"id": u["id"], "nome": u["nome"], "lp": u.get("lp_oper"), "lp_alvo": u.get("lp_alvo")}
+         "alvos": [{"id": u["id"], "nome": u["nome"], "lp": u.get("lp_oper"), "lp_alvo": u.get("lp_alvo"),
+                    "lp_vent": u.get("lp_vent")}
                    for u in unidades],
          "origem": origem}
     if temp is not None:
         p["temp"] = float(temp)
+    if vent:
+        p["vent"] = str(vent).upper()
     return gravar_pedido(p)
 
 
@@ -221,6 +226,63 @@ def _rede() -> dict:
     return d
 
 
+def _velocidades(c, guarda: Path, unid: list[dict]) -> list[str]:
+    """Velocidades que dá para usar: as da tela da central (relidas 1x por semana) + as que os aparelhos mostram."""
+    import acsmart
+    arq = guarda / "ac_ventilador.json"
+    try:
+        g = json.loads(arq.read_text(encoding="utf-8"))
+    except Exception:
+        g = {}
+    if time.time() - g.get("em", 0) > (7 * 86400 if g.get("tela") else 6 * 3600):
+        try:
+            g["tela"] = c.velocidades()
+        except Exception as e:
+            print(f"AC: não li as velocidades na tela da central: {type(e).__name__}")
+        g["em"] = time.time()
+        novo = True
+    else:
+        novo = False
+    vistos = {str(u.get("vent") or "").upper() for u in unid} & set(acsmart.VELOCIDADES)
+    juntos = set(g.get("vistos") or []) | vistos
+    if novo or juntos != set(g.get("vistos") or []):
+        g["vistos"] = sorted(juntos)
+        arq.write_text(json.dumps(g), encoding="utf-8")
+        print(f"AC: velocidades do ventilador: tela {g.get('tela')}, aparelhos {g['vistos']}")
+    # HIGH e AUTO existem em todo aparelho; as outras só se a central ou algum aparelho mostrar
+    ok = set(g.get("tela") or []) | juntos | {"HIGH", "AUTO"}
+    return [v for v in acsmart.VELOCIDADES if v in ok]
+
+
+def _ventilador(c, p, unid, vels) -> tuple[list[dict], str]:
+    """Muda a velocidade e confere. "MAX": tenta a mais forte e, em quem não aceitar, a seguinte (até HIGH)."""
+    ids = {a["id"] for a in p["alvos"]}
+    tentar = [v for v in vels if v in ("POWER", "SUPER_HIGH", "SUPERHIGH", "HIGH")] if p["vent"] == "MAX" else [p["vent"]]
+    falta, ficou = set(ids), {}
+    for v in tentar:
+        por_id = {u["id"]: u for u in unid}
+        lps = [por_id[i].get("lp_vent") for i in falta if i in por_id and str(por_id[i].get("vent")).upper() != v]
+        lps = [x for x in lps if x is not None]
+        if lps:
+            try:
+                c.definir(lps, v)
+            except Exception as e:
+                print(f"AC: ventilador {v} recusado: {type(e).__name__}")
+                continue
+            time.sleep(6)
+            unid = c.unidades()
+            por_id = {u["id"]: u for u in unid}
+        for i in list(falta):
+            if str((por_id.get(i) or {}).get("vent")).upper() == v:
+                falta.discard(i)
+                ficou[v] = ficou.get(v, 0) + 1
+        if not falta:
+            break
+    print(f"AC: ventilador {p['vent']}: {ficou}, sem mudar {len(falta)}")
+    nomes = [a["nome"] for a in p["alvos"] if a["id"] in falta]
+    return unid, ("" if not falta else "o ventilador não mudou em: " + ", ".join(nomes[:8]))
+
+
 def rodada_notebook(guarda: Path) -> dict:
     """Executa os pedidos novos e lê a central. Devolve a parte "ac" do retrato."""
     import acsmart
@@ -285,6 +347,8 @@ def rodada_notebook(guarda: Path) -> dict:
                     resp = c.definir(lps, f"{p['temp']:g}")
                     respostas[p["id"]] = str(resp)[:200]
                     acao = f"ajuste {p['temp']:g}°"
+                elif p.get("vent"):
+                    lps, acao = p["alvos"], f"ventilador {p['vent']}"  # enviado mais abaixo
                 else:
                     lps = [(por_id.get(a["id"]) or {}).get("lp_oper") or a.get("lp") for a in p["alvos"]]
                     c.ligar_desligar(lps, p["ligar"])
@@ -294,6 +358,7 @@ def rodada_notebook(guarda: Path) -> dict:
                 print(f"AC: pedido {p['id']} ({acao} {len(lps)}) enviado")
             except Exception as e:
                 feitos[p["id"]] = {"ok": False, "msg": f"a central recusou: {str(e)[:150]}", "em": out["gerado"]}
+        vels = _velocidades(c, guarda, unid)
         if mexeu:
             time.sleep(6)  # dá tempo da central atualizar o estado
             unid = c.unidades()
@@ -303,6 +368,18 @@ def rodada_notebook(guarda: Path) -> dict:
                     continue
                 f = feitos.get(p["id"])
                 if f and f.get("ok") and f.get("msg") == "enviado à central":
+                    aviso_v = ""
+                    if p.get("vent"):
+                        try:
+                            unid, aviso_v = _ventilador(c, p, unid, vels)
+                            por_id = {u["id"]: u for u in unid}
+                        except Exception as e:
+                            aviso_v = f"o ventilador não mudou ({str(e)[:80]})"
+                        if aviso_v:
+                            _diario(f"pedido {p['id']}: {aviso_v}")
+                    if p.get("vent") and p.get("temp") is None:
+                        f["msg"] = "confirmado na central" if not aviso_v else "enviado, mas " + aviso_v
+                        continue
                     if p.get("temp") is not None:
                         errados = [a["nome"] for a in p["alvos"]
                                    if abs(((por_id.get(a["id"]) or {}).get("alvo") or -99) - p["temp"]) > 0.3]
@@ -316,7 +393,10 @@ def rodada_notebook(guarda: Path) -> dict:
                                 f"{respostas.get(p['id'], '?')}")
                     f["msg"] = "confirmado na central" if not errados else \
                         "enviado, mas a central ainda não mostra a mudança em: " + ", ".join(errados[:8])
+                    if aviso_v:
+                        f["msg"] += "; " + aviso_v
         out["unidades"] = unid
+        out["velocidades"] = vels
     except Exception as e:
         out["erro"] = f"não consegui ler a central: {str(e)[:200]}"
         out["rede"] = _rede()  # vai só nos dados criptografados e no diário (não no registro público)

@@ -83,7 +83,7 @@ def faixa_sem_dados(ac) -> str:
 
 
 # botões que mandam ordem para os aparelhos: com a central fora, avisam em vez de fingir que mandaram
-MANDAM = ("s", "ts", "tbg", "ecg", "tgo", "tp")
+MANDAM = ("s", "ts", "tbg", "ecg", "tgo", "tp", "vs")
 
 
 def pode_mandar(uid) -> bool:
@@ -192,7 +192,7 @@ async def mudar_livre(bot, ligar: bool, quem: str, uid) -> str:
 
 def kb_menu():
     return Kb([[Bt("🔌 Ligar / desligar (áreas ou aparelhos)", callback_data="ac|m")],
-               [Bt("🌡️ Ajustar temperatura", callback_data="ac|tm")],
+               [Bt("🌡️ Temperatura", callback_data="ac|tm"), Bt("💨 Ventilador", callback_data="ac|vt")],
                [Bt("🏷️ Por área", callback_data="ac|a"), Bt("🔎 Quem está ligado", callback_data="ac|cfn")],
                [Bt("⏰ Horários", callback_data="ac|h"), Bt("📷 Ver imagem", callback_data="ac|img")],
                [Bt("🔓 Ligar fora do horário programado", callback_data="ac|lf")],
@@ -206,7 +206,7 @@ def kb_menu():
 
 def kb_principal():
     return Kb([[Bt("🔌 Ligar / desligar (áreas ou aparelhos)", callback_data="ac|m")],
-               [Bt("🌡️ Ajustar temperatura", callback_data="ac|tm")],
+               [Bt("🌡️ Temperatura", callback_data="ac|tm"), Bt("💨 Ventilador", callback_data="ac|vt")],
                [Bt("🏷️ Por área", callback_data="ac|a"), Bt("⏰ Horários", callback_data="ac|h")],
                [Bt("🔎 Quem está ligado", callback_data="ac|cfn"), Bt("🔄 Atualizar", callback_data="ac|r")],
                [Bt("🔓 Ligar fora do horário programado", callback_data="ac|lf")],
@@ -670,7 +670,8 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             tt, cab = TURBO_TEMP, "🚀 <b>TURBO</b>"
         else:
             tt, cab = ECO_TEMP, "🌿 <b>MODO ECONÔMICO</b>"
-        cab += f": <b>todos</b> os aparelhos das áreas marcadas ligados e ajustados em <b>{AI._num(tt)}</b>."
+        cab += f": <b>todos</b> os aparelhos das áreas marcadas ligados e ajustados em <b>{AI._num(tt)}</b>"
+        cab += ", com o <b>ventilador no máximo</b>." if acao == "tb" else "."
         g, ic = ("tbg", "🚀") if acao == "tb" else ("ecg", "🌿")
         linhas, lin = [], []
         for i, a in enumerate(AI.ORDEM):  # 18/12: escolher as áreas com caixinhas (já vem com o salão marcado)
@@ -735,15 +736,21 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             txt = (f"⏳ {ic} <b>{modo} até {ate_txt}</b>: pedido para {lig_txt}, por {B.esc(nome)}, enviado ao "
                    "notebook da loja. O resultado aparece aqui em alguns minutos.")
             await pedir(context.bot, True, desl, orig, q.message.chat.id, q.message.message_id, txt, editar=True)
+        if eco:
+            vent_ate_agora([x["id"] for x in us])  # saiu do turbo: o ventilador já pode voltar
+        else:
+            vent_guardar(us, ate)
+        vmax = None if eco else "MAX"
         if True:  # depois de ligar (o notebook faz os pedidos na ordem), ajusta a temperatura de todos
-            t2 = (f"⏳ {ic} <b>{modo} até {ate_txt}</b>: ajuste de <b>{AI._num(tt)}</b> nos {len(us)} aparelhos "
+            t2 = (f"⏳ {ic} <b>{modo} até {ate_txt}</b>: ajuste de <b>{AI._num(tt)}</b>{'' if eco else ' e ventilador no máximo'} nos {len(us)} aparelhos "
                   f"do salão, por {B.esc(nome)}, enviado ao notebook da loja. O resultado aparece aqui em alguns minutos.")
             if desl:
                 m2 = await q.message.reply_text(B.limpar_texto(t2), parse_mode=ParseMode.HTML)
-                await pedir(context.bot, True, us, orig, m2.chat.id, m2.message_id, t2, editar=False, temp=tt)
+                await pedir(context.bot, True, us, orig, m2.chat.id, m2.message_id, t2, editar=False, temp=tt,
+                            vent=vmax)
             else:
                 await pedir(context.bot, True, us, orig, q.message.chat.id, q.message.message_id, t2, editar=True,
-                            temp=tt)
+                            temp=tt, vent=vmax)
     elif acao == "tt":  # testar equipamentos: escolher todos ou uma área
         await q.answer()
         est = B.ler(_arq("ac_estado.json"), {})
@@ -791,6 +798,39 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         linhas.append([Bt("☰ Menu do ar", callback_data="ac|menu")])
         await mostrar("<b>Ajustar temperatura</b>\nEscolha o aparelho (entre parênteses: o ajuste atual).",
                       Kb(linhas))
+    elif acao == "vt":  # 24/12: ventilador
+        await q.answer()
+        if not any(x.get("ligado") for x in ac["unidades"]):
+            await mostrar("Nenhum aparelho ligado agora para mudar o ventilador.",
+                          Kb([[Bt("⬅️ Voltar", callback_data="ac|menu")]]))
+            return
+        await mostrar(*tela_sel(ac, "vt", "A", 0, 0))
+    elif acao == "vu":
+        lst = _alvos_temp(ac, partes[2])
+        if not lst:
+            await q.answer("Aparelho não encontrado ou desligado.", show_alert=True)
+            return
+        await q.answer()
+        cont = {}
+        for x in lst:
+            cont[vent_txt(x.get("vent"))] = cont.get(vent_txt(x.get("vent")), 0) + 1
+        bts = [Bt("🌪️ Máximo", callback_data=f"ac|vs|{partes[2]}|MAX")]
+        bts += [Bt(vent_txt(v).capitalize(), callback_data=f"ac|vs|{partes[2]}|{v}") for v in vent_opcoes(ac)]
+        linhas = [bts[i:i + 2] for i in range(0, len(bts), 2)] + [[Bt("⬅️ Voltar", callback_data="ac|vt")]]
+        await mostrar(f"💨 <b>Ventilador de {len(lst)} aparelho(s)</b>\nAgora: "
+                      + ", ".join(f"{n} em {B.esc(k)}" for k, n in cont.items()) + "\nEscolha a velocidade:", Kb(linhas))
+    elif acao == "vs":
+        lst, v = _alvos_temp(ac, partes[2]), partes[3]
+        if not lst:
+            await q.answer("Aparelho não encontrado ou desligado.", show_alert=True)
+            return
+        await q.answer("Enviando…")
+        quem = getattr(q.from_user, "first_name", None) or "alguém"
+        vent_esquecer([x["id"] for x in lst])  # escolha da pessoa: o fim do turbo não desfaz
+        txt = (f"⏳ Ventilador em <b>{vent_txt(v)}</b> (pedido por {B.esc(quem)}): "
+               + ", ".join(B.esc(x["nome"]) for x in lst) + ". O resultado aparece aqui em alguns minutos.")
+        await pedir(context.bot, True, lst, f"vent:{q.from_user.id}", q.message.chat.id, q.message.message_id,
+                    txt, editar=True, vent=v)
     elif acao == "tu":  # escolher a temperatura
         alvo = partes[2]
         lig = [x for x in ac["unidades"] if x.get("ligado")]
@@ -888,19 +928,19 @@ async def sem_erro(bot, lst):
     return [u for u in lst if not _com_erro(u)]
 
 
-async def pedir(bot, ligar, lst, origem, chat, msg_id, texto, editar, temp=None, acompanhar=True):
+async def pedir(bot, ligar, lst, origem, chat, msg_id, texto, editar, temp=None, acompanhar=True, vent=None):
     import ac_local
-    if (ligar or temp is not None) and _origem_auto(origem):  # última barreira
+    if (ligar or temp is not None or vent) and _origem_auto(origem):  # última barreira
         lst = await sem_erro(bot, lst)
         if not lst:
             return
-    if temp is None:
+    if temp is None and not vent:
         try:
             rel_marcar_origem(lst, origem)
         except Exception:
             B.log.warning("AC: não marquei a origem do pedido no relatório", exc_info=True)
     try:
-        p = await asyncio.to_thread(ac_local.novo_pedido, ligar, lst, origem, temp)
+        p = await asyncio.to_thread(ac_local.novo_pedido, ligar, lst, origem, temp, vent)
     except Exception as e:
         import re as _re
         curto = _re.sub(r"https?://\S+", "", str(e)).replace("For more information check:", "").strip()[:160]
@@ -1182,6 +1222,11 @@ async def vigiar(context: ContextTypes.DEFAULT_TYPE):
         await part_tick(bot, ac, est)
     except Exception:
         B.log.exception("AC: partida das 11h falhou")
+    if not solto:
+        try:
+            await vent_tick(bot, ac)
+        except Exception:
+            B.log.exception("AC: volta do ventilador falhou")
     await horarios_tick(bot, ac, est, so_varredura=solto)
     if not solto:
         await conferencias_tick(bot, ac, est)
@@ -1618,6 +1663,7 @@ SEL_MODOS = {
     "ld": ("🔌 Ligar / desligar", "Marque as áreas (ou toque em <b>Escolher aparelho por aparelho</b>) e depois "
                                  "escolha <b>Ligar</b> ou <b>Desligar</b>."),
     "tp": ("🌡️ Ajustar temperatura", "Marque as áreas ou os aparelhos <b>ligados</b> e depois escolha a temperatura."),
+    "vt": ("💨 Ventilador", "Marque as áreas ou os aparelhos <b>ligados</b> e depois escolha a velocidade."),
     "lf": ("🔓 Ligar fora do horário programado", "Marque o que liberar. Liberando, o robô <b>não desliga</b> esses "
                                                  "aparelhos até o fim do período (nem mexe com o automático 23°)."),
 }
@@ -1642,7 +1688,7 @@ def _unidades_umask(ac, umask: int) -> list[dict]:
 
 
 def _sel_filtro(modo, x) -> bool:
-    return bool(x.get("ligado")) if modo == "tp" else True
+    return bool(x.get("ligado")) if modo in ("tp", "vt") else True
 
 
 def tela_sel(ac, modo: str, nivel: str, amask: int, umask: int):
@@ -1659,8 +1705,8 @@ def tela_sel(ac, modo: str, nivel: str, amask: int, umask: int):
                 continue
             on = sum(1 for x in us if x.get("ligado"))
             marc = amask & (1 << i)
-            info = f"{on} lig." if modo == "tp" else f"{on}/{len(us)}"
-            if modo == "tp" and not on:
+            info = f"{on} lig." if modo in ("tp", "vt") else f"{on}/{len(us)}"
+            if modo in ("tp", "vt") and not on:
                 continue
             lin.append(Bt(f"{'☑️' if marc else '⬜'} {a.replace('Salão ', '')} ({info})",
                           callback_data=cb("A", amask ^ (1 << i), 0)))
@@ -1689,6 +1735,8 @@ def tela_sel(ac, modo: str, nivel: str, amask: int, umask: int):
             rot = f"{'☑️' if marc else '⬜'} {_ico(x)} {x['nome'][:15]}"
             if modo == "tp":
                 rot += f" {AI._num(x.get('alvo'))}"
+            elif modo == "vt":
+                rot += f" {vent_txt(x.get('vent'))}"
             lin.append(Bt(rot, callback_data=cb("U", amask, umask ^ (1 << j))))
             if len(lin) == 2:
                 linhas.append(lin)
@@ -1716,6 +1764,8 @@ def tela_sel(ac, modo: str, nivel: str, amask: int, umask: int):
                 linhas.append(acoes)
         elif modo == "tp":
             linhas.append([Bt(f"🌡️ Escolher a temperatura ({len(sel)})", callback_data=f"ac|tu|{quem}")])
+        elif modo == "vt":
+            linhas.append([Bt(f"💨 Escolher a velocidade ({len(sel)})", callback_data=f"ac|vu|{quem}")])
         elif modo == "lf":
             linhas.append([Bt(f"🔓 Liberar os marcados ({len(sel)})", callback_data=f"ac|lfg|{quem}")])
     if extra:
@@ -1975,6 +2025,71 @@ async def pre_tick(bot, ac, est):
         B.gravar(_arq("ac_pre.json"), c)
 
 
+# ------------------------------------------------------------------ 24/12: ventilador (pedido do Pedro)
+# No turbo o ventilador vai ao máximo; quando o turbo acaba, volta para a velocidade que estava antes.
+VENT_TXT = {"MAX": "máximo", "POWER": "potência máxima", "SUPER_HIGH": "super alta", "SUPERHIGH": "super alta",
+            "HIGH": "alta", "MID": "média", "MED": "média", "MIDDLE": "média", "LOW": "baixa", "SLOW": "mínima",
+            "AUTO": "automática"}
+VENT_FORTES = ("POWER", "SUPER_HIGH", "SUPERHIGH", "HIGH")
+
+
+def vent_txt(v) -> str:
+    return VENT_TXT.get(str(v or "").upper(), str(v or "—").lower())
+
+
+def vent_opcoes(ac) -> list[str]:
+    """Velocidades informadas pelo notebook (as que a central mostra); sem elas, só as básicas."""
+    return [v for v in (ac.get("velocidades") or ["HIGH", "AUTO"]) if v in VENT_TXT]
+
+
+def vent_guardar(us, ate):
+    g = B.ler(_arq("ac_vent_antes.json"), {})
+    for u in us:
+        k = str(u["id"])
+        antes = g[k]["vent"] if k in g else (str(u.get("vent") or "").upper() or "AUTO")
+        g[k] = {"vent": antes, "ate": max(ate, (g.get(k) or {}).get("ate", 0)), "n": 0}
+    B.gravar(_arq("ac_vent_antes.json"), g)
+
+
+def vent_esquecer(ids):
+    g = B.ler(_arq("ac_vent_antes.json"), {})
+    if any([g.pop(str(i), None) for i in ids]):  # lista: tira todos, não só o primeiro
+        B.gravar(_arq("ac_vent_antes.json"), g)
+
+
+def vent_ate_agora(ids):
+    g = B.ler(_arq("ac_vent_antes.json"), {})
+    for i in ids:
+        if str(i) in g:
+            g[str(i)]["ate"] = time.time()
+    B.gravar(_arq("ac_vent_antes.json"), g)
+
+
+async def vent_tick(bot, ac):
+    """Fim do turbo: devolve a velocidade de antes (até 3 tentativas). Aparelho desligado espera religar."""
+    g = B.ler(_arq("ac_vent_antes.json"), {})
+    if not g:
+        return
+    agora, por_id, mudou, voltar = time.time(), {str(u["id"]): u for u in ac["unidades"]}, False, {}
+    for k, r in list(g.items()):
+        if agora < r["ate"]:
+            continue
+        u = por_id.get(k)
+        atual = str((u or {}).get("vent") or "").upper()
+        # já voltou, mexeram nele, ou antes do turbo já estava forte: nada a fazer
+        if not u or atual not in VENT_FORTES or atual == r["vent"] or r["n"] >= 3 or agora > r["ate"] + 24 * 3600:
+            g.pop(k)
+            mudou = True
+        elif u.get("ligado") and not _com_erro(u) and agora - r.get("ts", 0) > 6 * 60:
+            r["n"], r["ts"] = r["n"] + 1, agora
+            voltar.setdefault(r["vent"], []).append(u)
+            mudou = True
+    if mudou:
+        B.gravar(_arq("ac_vent_antes.json"), g)
+    for v, lst in voltar.items():
+        await pedir(bot, None, lst, "auto:vent", destino()[0], None, "", editar=False, acompanhar=False, vent=v)
+
+
 # ------------------------------------------------------------------ 24/12: partida das 11h (pedido do Pedro)
 # Às 11:00 liga os salões em TURBO (19°) por 30 min e depois devolve ao controle normal (alvo do automático).
 PART_PADRAO = {"ativo": True, "inicio": "11:00", "minutos": 30, "areas": ["Salão Jeri", "Salão Canoa", "Recepção", "Bar"]}
@@ -2003,7 +2118,7 @@ def tela_part(ac):
     c = part_cfg()
     us = part_alvos(ac)
     L = [f"⏱️ <b>Partida das {c['inicio']}</b>: " + ("✅ ligada, todo dia" if c["ativo"] else "⛔ desligada"), "",
-         f"O robô liga os aparelhos das áreas marcadas em <b>{AI._num(TURBO_TEMP)}</b> por <b>{c['minutos']} min</b>. "
+         f"O robô liga os aparelhos das áreas marcadas em <b>{AI._num(TURBO_TEMP)}</b>, com o ventilador no máximo, por <b>{c['minutos']} min</b>. "
          f"Depois volta para <b>{AI._num(auto_cfg()['alvo'])}</b> e o controle automático assume.",
          f"Aparelhos: <b>{len(us)}</b> (os com erro ficam de fora).",
          "No modo LIVRE ela não liga. Em 25/12 e 01/01 ele pergunta antes."]
@@ -2051,16 +2166,18 @@ async def part_iniciar(bot, ac, est, st):
     for u in us:
         folga[str(u["id"])] = max(folga.get(str(u["id"]), 0), ate)
     B.gravar(_arq("ac_folga.json"), folga)
+    vent_guardar(us, ate)
     desl = [u for u in us if not u.get("ligado")]
     texto = (f"⏱️ <b>Partida das {c['inicio']}</b>: "
              + (f"ligando {len(desl)} aparelho(s)" if desl else "já estavam todos ligados")
-             + f" em <b>turbo {AI._num(TURBO_TEMP)}</b> até {hj + timedelta(minutes=c['minutos']):%H:%M}. "
+             + f" em <b>turbo {AI._num(TURBO_TEMP)}</b>, ventilador no máximo, até {hj + timedelta(minutes=c['minutos']):%H:%M}. "
              f"Depois volto para {AI._num(auto_cfg()['alvo'])}.\n" + ", ".join(B.esc(u["nome"]) for u in us[:25]))
     m = await avisar(bot, texto)
     chat, _ = destino()
     if desl:
         await pedir(bot, True, desl, "partida", chat, m.message_id if m else None, texto, editar=False)
-    await pedir(bot, True, us, "partida", chat, None, "", editar=False, temp=TURBO_TEMP, acompanhar=False)
+    await pedir(bot, True, us, "partida", chat, None, "", editar=False, temp=TURBO_TEMP, acompanhar=False,
+                vent="MAX")
 
 
 async def part_tick(bot, ac, est):
