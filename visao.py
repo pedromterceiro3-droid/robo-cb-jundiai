@@ -106,15 +106,15 @@ def _json_da_resposta(txt: str):
 
 
 async def perguntar(foto: bytes, pergunta: str, mime: str = "image/jpeg", timeout: float = 40,
-                    tag: str = "outros") -> dict | None:
+                    tag: str = "outros", evitar: str = "") -> dict | None:
     """Manda a foto + pergunta e devolve o JSON da resposta (ou None)."""
     if not foto:
         return None
-    return await perguntar_partes([foto, pergunta], mime, timeout, tag=tag)
+    return await perguntar_partes([foto, pergunta], mime, timeout, tag=tag, evitar=evitar)
 
 
 async def perguntar_partes(partes: list, mime: str = "image/jpeg", timeout: float = 60,
-                          tag: str = "outros") -> dict | None:
+                          tag: str = "outros", evitar: str = "") -> dict | None:
     """19/12: várias fotos e textos intercalados (bytes = foto, str = texto)."""
     chave = (os.getenv("GEMINI_API_KEY") or "").strip()
     if not chave or time.time() < _PAUSA_ATE[0]:
@@ -129,6 +129,8 @@ async def perguntar_partes(partes: list, mime: str = "image/jpeg", timeout: floa
     corpo = {"contents": [{"parts": pp}],
              "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}}
     modelos = _ordem(tag)
+    if evitar:  # 25/12: segunda leitura só vale se for de OUTRO tipo de modelo (Lite x Flash)
+        modelos = [m for m in modelos if ("lite" in m) != ("lite" in evitar)]
     if not modelos:
         await _contar("limite", tag=tag)
         return None
@@ -178,78 +180,59 @@ async def perguntar_partes(partes: list, mime: str = "image/jpeg", timeout: floa
 
 
 # ------------------------------------------------------------------ relógio do fechamento
-P_RELOGIO = (
-    "Foto do FECHAMENTO da cozinha de um restaurante. Normalmente mostra um relógio digital de LED vermelho "
-    "(hora HH:MM:SS em cima; embaixo DIA, MÊS, ANO e temperatura; indicador AM/PM à esquerda da hora) e, às vezes, "
-    "o PAINEL ELÉTRICO da exaustão/insuflamento (caixa bege com botões-luz vermelhos redondos e chaves seletoras "
-    "pretas giratórias). Leia exatamente o que aparece, sem corrigir nem adivinhar.\n"
-    "1) Relógio: data e hora. Diga se o indicador AM ou PM está aceso.\n"
-    "2) Painel (se aparecer): quantas luzes vermelhas estão ACESAS (brilhando) e quantas APAGADAS; quantas chaves "
-    "pretas estão viradas para a ESQUERDA e quantas para a DIREITA (o risco/marca branca da chave indica a posição).\n"
-    "3) Registros de GÁS (se aparecer a tubulação amarela de gás): são 3 manoplas azuis grandes na tubulação "
-    "principal (ignore a valvulinha pequena do manômetro). Para cada uma, diga se está VIRADA PARA BAIXO, "
-    "atravessada/contra o sentido do cano (= FECHADO, o padrão do fechamento) ou ALINHADA ao cano (= ABERTO).\n"
-    "0) ANTES DE TUDO, classifique a foto em \"tipo\": \"exaustao\" = o quadro/painel de comando da "
-    "exaustão e insuflamento (botões-luz vermelhos e chaves pretas); \"gas\" = a tubulação/cavalete AMARELO de gás "
-    "com as 3 MANOPLAS AZUIS; \"outro\" = qualquer outra coisa (portas, medidor/relógio de consumo de gás na "
-    "caixa amarela SEM manoplas azuis, quadros de disjuntores, câmaras, cozinha, salão etc.). Na dúvida, \"outro\".\n"
-    "JSON: {\"tipo\": \"exaustao\"|\"gas\"|\"outro\", \"tem_relogio\": true/false, \"legivel\": true/false, \"dia\": int|null, \"mes\": int|null, "
-    "\"ano\": int|null (4 dígitos), \"hora\": \"HH:MM\"|null, \"am_pm\": \"AM\"|\"PM\"|null, "
-    "\"certeza\": \"alta\"|\"media\"|\"baixa\", \"tem_painel\": true/false, \"luzes_acesas\": int|null, "
-    "\"luzes_apagadas\": int|null, \"chaves_esquerda\": int|null, \"chaves_direita\": int|null, "
-    "\"tem_gas\": true/false, \"registros_fechados\": int|null, \"registros_abertos\": int|null}. "
-    "Se não houver data visível no display, use legivel=false.")
+# 25/12: refeito com as fotos certas do fechamento. A HORA não é mais lida (o segmento apagado do display
+# confundia: 4:04 virava 14:04). Só contam a data, o painel da exaustão e as manoplas do gás.
+P_RELOGIO = """Foto do FECHAMENTO de um restaurante. Primeiro classifique em "tipo":
+- "exaustao": a CAIXA BEGE de comando da exaustão/insuflamento, com etiqueta "SEQUÊNCIA DE PARTIDA 1-2-3-4", botões
+  redondos VERMELHOS grandes e chaves seletoras PRETAS com risco branco. Ao lado costuma haver um relógio de LED.
+- "gas": a tubulação AMARELA de gás na parede, com 3 MANOPLAS AZUIS compridas. Costuma haver um relógio de LED acima.
+- "outro": qualquer outra coisa. São "outro": portão/porta de enrolar, bandeira, portas, câmara fria, caixas cinzas
+  com visor digital de temperatura (mesmo com luz ou número vermelho), quadro de disjuntores, medidor de gás na caixa
+  amarela com grade (sem manoplas azuis), cozinha e salão. Sem a caixa bege com os botões vermelhos e sem as manoplas
+  azuis, é "outro".
+Depois, leia sem adivinhar:
+1) DATA do relógio de LED: os números PEQUENOS da linha de baixo, em cima de DIA, MÊS e ANO. IGNORE a hora (números
+   grandes) e a temperatura. Se a data não estiver nítida, legivel = false.
+2) Só em "exaustao": dos botões redondos vermelhos (normalmente 5), quantos estão ACESOS (brilhando, com luz própria) e
+   quantos APAGADOS (vermelho fosco, só refletindo a luz do ambiente). Das chaves pretas com risco branco (normalmente
+   4), quantas apontam para a ESQUERDA (inclusive para cima à esquerda) e quantas para a DIREITA. Ignore a fechadura
+   pequena da lateral.
+3) Só em "gas": das 3 manoplas azuis grandes, quantas estão FECHADAS (para baixo, atravessadas em relação ao cano) e
+   quantas ABERTAS (alinhadas ao cano). Ignore a alavanca pequena perto do manômetro.
+JSON: {"tipo": "exaustao"|"gas"|"outro", "tem_relogio": true/false, "legivel": true/false, "dia": int|null,
+"mes": int|null, "ano": int|null (4 dígitos), "certeza": "alta"|"media"|"baixa", "luzes_acesas": int|null,
+"luzes_apagadas": int|null, "chaves_esquerda": int|null, "chaves_direita": int|null,
+"registros_fechados": int|null, "registros_abertos": int|null}."""
 
 
 async def ler_relogio(foto: bytes) -> dict | None:
-    """{'dia','mes','ano','hora','am_pm','certeza','painel'} quando a data foi lida com segurança;
-    se só o painel aparecer, devolve {'painel': {...}} sem data."""
+    """{'tipo','painel','dia','mes','ano'} (a data só vem se foi lida com segurança); {'outro': True} para foto que
+    não é do controle; None = o Gemini não respondeu."""
     j = await perguntar(foto, P_RELOGIO, tag="relogio")
     if not j:
         return None
-    if str(j.get("tipo") or "").lower() == "outro":  # 21/12: porta, medidor, quadro de disjuntores…: não é do controle
-        return {"outro": True}
-    painel = None
-    if j.get("tem_painel"):
+    tipo = str(j.get("tipo") or "").lower()
+    if tipo == "exaustao":
         painel = {k: j.get(k) for k in ("luzes_acesas", "luzes_apagadas", "chaves_esquerda", "chaves_direita")}
-    if j.get("tem_gas"):  # 20/12: registros de gás (alavanca atravessada = fechado)
-        painel = dict(painel or {}, gas=True, registros_fechados=j.get("registros_fechados"),
-                      registros_abertos=j.get("registros_abertos"))
-    ok_data = j.get("tem_relogio") and j.get("legivel") and (j.get("certeza") or "").lower() != "baixa"
+        if not any(painel.values()):  # disse que é o painel, mas não viu nenhum botão nem chave
+            return {"outro": True}
+    elif tipo == "gas":
+        painel = {"gas": True, "registros_fechados": j.get("registros_fechados"),
+                  "registros_abertos": j.get("registros_abertos")}
+        if not (painel["registros_fechados"] or painel["registros_abertos"]):
+            return {"outro": True}
+    else:
+        return {"outro": True}
+    r = {"tipo": tipo, "painel": painel}
     try:
         d, m, a = int(j["dia"]), int(j["mes"]), int(j["ano"])
-        if a < 100:
-            a += 2000
-        ok_data = ok_data and 1 <= d <= 31 and 1 <= m <= 12 and 2000 <= a <= 2100
+        a += 2000 if a < 100 else 0
+        if (j.get("tem_relogio") and j.get("legivel") and (j.get("certeza") or "").lower() != "baixa"
+                and 1 <= d <= 31 and 1 <= m <= 12 and 2000 <= a <= 2100):
+            r.update(dia=d, mes=m, ano=a)
     except Exception:
-        ok_data = False
-    if not ok_data:
-        return {"painel": painel} if painel else None
-    return {"dia": d, "mes": m, "ano": a, "hora": j.get("hora"), "am_pm": j.get("am_pm"),
-            "certeza": j.get("certeza"), "painel": painel}
-
-
-def diferenca_hora(hora: str | None, am_pm: str | None, postada) -> int | None:
-    """19/12: minutos entre a hora do relógio e a hora da foto (o relógio pode estar em 12h com AM/PM)."""
-    import re as _re
-    m = _re.match(r"\s*(\d{1,2})[:h.](\d{2})", str(hora or ""))
-    if not m:
-        return None
-    h, mi = int(m.group(1)), int(m.group(2))
-    cands = {h % 24}
-    if (am_pm or "").upper() == "PM" and h < 12:
-        cands = {h + 12}
-    elif (am_pm or "").upper() == "AM":
-        cands = {h % 12}
-    elif h <= 12:
-        cands = {h % 12, (h % 12) + 12}
-    alvo = postada.hour * 60 + postada.minute
-    melhor = None
-    for c in cands:
-        dif = abs(c * 60 + mi - alvo)
-        dif = min(dif, 1440 - dif)
-        melhor = dif if melhor is None else min(melhor, dif)
-    return melhor
+        pass
+    return r
 
 
 # ------------------------------------------------------------------ medidores (água / gás / energia)
@@ -311,12 +294,14 @@ def _juntar_linhas(j: dict) -> dict:
     return dict(j, inteiros=inteiros, decimais=dec.replace(".", "") or None)
 
 
-async def qual_medidor(foto: bytes, legenda: str = "") -> dict | None:
+async def qual_medidor(foto: bytes, legenda: str = "", tag: str = "medidor",
+                       evitar: str = "") -> dict | None:
     """24/12 (tópico de consumos): que medidor é e que número aparece. None = o Gemini não respondeu."""
     leg = f"Quem mandou escreveu: \"{re.sub(r'[^0-9A-Za-zÀ-ÿ .,/()-]', ' ', legenda)[:150]}\"." if legenda else ""
-    j = await perguntar(foto, P_QUAL_MEDIDOR.format(legenda=leg), tag="medidor")
+    j = await perguntar(foto, P_QUAL_MEDIDOR.format(legenda=leg), tag=tag, evitar=evitar)
     if not j:
         return None
+    j["_modelo"] = (_MODELO_OK or [""])[0]
     j = _juntar_linhas(j)
     g = str(j.get("grandeza") or "").lower()
     if j.get("tipo") == "energia" and g and g != "kwh":  # painel em outra tela: o número não serve

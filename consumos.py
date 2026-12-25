@@ -28,11 +28,17 @@ MEDS = [  # nome igual ao do config.toml ([[baixa_telegram.leituras]]), rótulo,
     ("Gás ar cond. (m³)", "❄️ Gás do ar-condicionado", "gas", "m³"),
 ]
 INFO = {m[0]: m for m in MEDS}
-# consumo normal por dia na tela da GIA (12 a 20/12); vale até o robô ter histórico próprio
-TIPICO = {"Água (m³)": 18, "Energia (kWh)": 990, "Gás cozinha (m³)": 118, "Gás ar cond. (m³)": 72}
-# última leitura na GIA (20/12): ponto de partida, se o robô não tiver nada mais novo
-GIA_DIA = "2026-12-20"
-GIA = {"Água (m³)": 28497.30, "Energia (kWh)": 1792498.74, "Gás cozinha (m³)": 222983.57, "Gás ar cond. (m³)": 80343.66}
+# histórico da GIA (consumo por dia, 13 a 25/12; 15 e 16/12 do gás do ar ficaram fora: a água foi lançada ali)
+HIST_GIA = {
+    "Água (m³)": [18.3, 18.5, 10.7, 11.3, 14.4, 20.4, 20.9, 19.2, 15.0, 13.6, 14.7, 13.6, 19.2],
+    "Energia (kWh)": [1030.24, 958.68, 934.43, 964.16, 1004.14, 1000.12, 1015.05, 974.17, 1040.49, 1063.57, 926.35,
+                      982.49, 1055.45],
+    "Gás cozinha (m³)": [126.22, 112.58, 99.43, 97.31, 95.37, 122.76, 131.20, 136.30, 105.57, 112.05, 94.94, 87.04,
+                         155.77],
+    "Gás ar cond. (m³)": [73.82, 68.73, 58.41, 73.82, 62.66, 73.13, 71.16, 67.33, 85.78, 82.86, 103.93]}
+# última leitura na GIA (25/12): ponto de partida, se o robô não tiver nada mais novo
+GIA_DIA = "2026-12-25"
+GIA = {"Água (m³)": 28573.40, "Energia (kWh)": 1797567.09, "Gás cozinha (m³)": 223538.94, "Gás ar cond. (m³)": 80754.72}
 ORDEM_GIA = ["Energia (kWh)", "Gás cozinha (m³)", "Gás ar cond. (m³)", "Água (m³)"]  # ordem das colunas da GIA
 DIA_TABELA = "2026-11-27"  # data da tabela em [baixa_telegram.leitura_inicial]
 AGUA = "Água (m³)"
@@ -146,21 +152,41 @@ def _noite(d, c):
     return round(c["valor"] - f["valor"], 2) if f and c.get("valor") is not None else None
 
 
-def _estranho(d, med, consumo, desde) -> str:
-    """Aviso se o consumo por dia estiver muito fora do normal deste medidor."""
-    if consumo is None:
-        return ""
-    if consumo < 0:
-        return "é MENOR que a última leitura"
-    h = datetime.now(B.FUSO).date()
-    hist = [r[med]["por_dia"] for k, r in (d.get("reg") or {}).items()
-            if k < h.isoformat() and med in r and r[med].get("por_dia")]
-    normal = median(hist[-15:]) if len(hist) >= 3 else TIPICO.get(med)
-    if normal and desde:
-        dias = max((h - date.fromisoformat(desde)).days, 1)
-        if consumo / dias > 3 * normal:
-            return "o consumo está bem acima do normal"
-    return ""
+def _historico(d, med) -> list[float]:
+    """Consumo por dia dos últimos registros (o do robô e, enquanto for pouco, o da GIA)."""
+    h = datetime.now(B.FUSO).date().isoformat()
+    robo = [r[med]["por_dia"] for k, r in sorted((d.get("reg") or {}).items())
+            if h > k > GIA_DIA and med in r and r[med].get("por_dia")]
+    return (HIST_GIA.get(med, []) + robo)[-14:]
+
+
+def avaliar(d, med, valor) -> dict:
+    """Compara com os outros dias. nivel: ok | atencao | grave (grave não registra sem o gestor)."""
+    ant, desde = anterior(med)
+    if ant is None or valor is None:
+        return {"nivel": "ok", "txt": ""}
+    cons = round(valor - ant, 2)
+    dias = max((datetime.now(B.FUSO).date() - date.fromisoformat(desde)).days, 0) if desde else 1
+    hist = _historico(d, med)
+    normal = median(hist) if hist else None
+    r = {"cons": cons, "dias": dias, "por_dia": round(cons / max(dias, 1), 2), "normal": normal, "nivel": "ok", "txt": ""}
+    # o número é de OUTRO medidor? (em 15/12 a água foi lançada no gás do ar)
+    for m in INFO:
+        a = anterior(m)[0]
+        if m != med and a and 0 <= valor - a <= a * 0.003 and not 0 <= cons <= ant * 0.02:
+            return dict(r, nivel="grave", txt=f"este número parece ser de {INFO[m][1].split(' ', 1)[1]}")
+    if cons < 0:
+        return dict(r, nivel="grave", txt=f"é MENOR que a última leitura ({B._fmt_br(ant)})")
+    if not normal or dias == 0:  # 2ª leitura no mesmo dia: só não pode passar de um dia inteiro
+        if normal and cons > 1.7 * max(hist):
+            return dict(r, nivel="grave", txt="subiu demais para o mesmo dia")
+        return r
+    q = r["por_dia"] / normal
+    if q > 3 or (q < 0.1 and med != AGUA):
+        return dict(r, nivel="grave", txt=("muito acima" if q > 3 else "muito abaixo") + " dos outros dias")
+    if r["por_dia"] > 1.25 * max(hist) or r["por_dia"] < 0.75 * min(hist):
+        return dict(r, nivel="atencao", txt=("acima" if q > 1 else "abaixo") + " dos últimos 14 dias")
+    return r
 
 
 # ------------------------------------------------------------------ que medidor é
@@ -226,9 +252,19 @@ def _texto(d, c) -> str:
             cons = round(c["valor"] - ant, 2)
             quando = f"{date.fromisoformat(dia):%d/%m}" if dia else "tabela inicial"
             L.append(f"Consumo: <b>{B._fmt_br(cons)}</b> {INFO[med][3]} (desde {quando}: {B._fmt_br(ant)})")
-            e = _estranho(d, med, cons, dia)
-            if e:
-                L.append(f"⚠️ <b>Confira:</b> {e}.")
+            av = avaliar(d, med, c["valor"])
+            if av.get("normal") and av["dias"] >= 1:
+                L.append(f"Por dia: <b>{B._fmt_br(av['por_dia'])}</b> (normal: {B._fmt_br(av['normal'])})")
+            if av["txt"]:
+                L.append(("🚨 <b>Não bate:</b> " if av["nivel"] == "grave" else "⚠️ <b>Confira:</b> ") + av["txt"] + ".")
+        if c.get("digitado"):
+            L.append("✍️ Número digitado.")
+        elif c.get("lido2") is not None:
+            L.append("🔎 Duas leituras da foto: iguais." if abs(c["lido2"] - c["valor"]) < 0.015 else
+                     f"⚠️ <b>As duas leituras da foto não bateram:</b> {B._fmt_br(c['valor'])} e {B._fmt_br(c['lido2'])}. "
+                     "Olhe o medidor e, se precisar, corrija em 🔢.")
+        elif "lido2" in c:
+            L.append("🔎 Só consegui ler a foto uma vez: confira os números.")
         if med == AGUA and not fechamento(c):
             n = _noite(d, c)
             if n is not None:
@@ -308,13 +344,23 @@ async def _foto(bot, msg):
                 B.log.warning("Consumos: não li as últimas leituras no Leankeep: %s", str(e)[:150])
             if B.VISAO.disponivel():
                 f = await bot.get_file(fid)
-                j = await B.VISAO.qual_medidor(bytes(await f.download_as_bytearray()), legenda)
+                dados = bytes(await f.download_as_bytearray())
+                j = await B.VISAO.qual_medidor(dados, legenda)
             med, valor = identificar(j, legenda)
+            lido2 = None
+            if med and valor is not None and j:  # 25/12: segunda leitura independente (outro modelo)
+                try:
+                    j2 = await asyncio.wait_for(B.VISAO.qual_medidor(
+                        dados, legenda, tag="medidor2", evitar=j.get("_modelo") or "flash"), 75)
+                    if j2 and j2.get("legivel") and j2.get("tipo") == j.get("tipo"):
+                        lido2 = (B.VISAO.casar_leitura(j2, anterior(med)[0]) or {}).get("valor")
+                except Exception as e:
+                    B.log.info("Consumos: segunda leitura falhou: %s", str(e)[:100])
             if j and j.get("tipo") == "outro" and not med:
                 await B.reagir(bot, msg, "🤔")
                 return  # não é medidor: não polui o tópico
             c = {"chat": msg.chat.id, "foto": fid, "med": med,
-                 "quando": msg.date.astimezone(B.FUSO).isoformat(timespec="minutes"), "valor": valor, "de": msg.from_user.id if msg.from_user else 0,
+                 "quando": msg.date.astimezone(B.FUSO).isoformat(timespec="minutes"), "valor": valor, "lido2": lido2, "de": msg.from_user.id if msg.from_user else 0,
                  "tela": str((j or {}).get("tela_errada") or "")[:10]}
             m = await B.enviar(bot, msg.chat.id, _texto(_ler(), c), reply_to_message_id=msg.message_id,
                                message_thread_id=msg.message_thread_id if msg.is_topic_message else None)
@@ -341,6 +387,7 @@ async def _numero(bot, msg, alvo) -> bool:
                        message_thread_id=msg.message_thread_id if msg.is_topic_message else None)
         return True
     c["valor"], c["digitado"] = B._num_br(n), True
+    c.pop("visto", None)
     if alvo in (d.get("pedidos") or {}):
         d["pedidos"].pop(alvo)
         try:
@@ -371,6 +418,7 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_reply_markup(_kb(c, mid))
     elif acao == "M":
         c["med"] = MEDS[int(p[3])][0]
+        c.pop("visto", None)
         _gravar(d)
         await q.answer(INFO[c["med"]][1])
         await _redesenhar(context.bot, d, mid)
@@ -403,9 +451,19 @@ async def _registrar(q, context, mid):
         await q.answer("Falta o medidor ou o número.", show_alert=True)
         return
     ant, dia = anterior(c["med"])
-    if ant is not None and c["valor"] < ant and not _gestor(q.from_user.id):
-        await q.answer(f"O número é MENOR que a última leitura ({B._fmt_br(ant)}). Corrija o número. "
-                       "Se a leitura antiga é que está errada, só o gestor pode confirmar.", show_alert=True)
+    av = avaliar(_ler(), c["med"], c["valor"])
+    if av["nivel"] == "grave" and not _gestor(q.from_user.id):
+        await q.answer(f"Não registrei: {av['txt']}. Confira o medidor e corrija o número. "
+                       "Se estiver certo mesmo, só o gestor pode confirmar.", show_alert=True)
+        return
+    diverge = c.get("lido2") is not None and abs(c["lido2"] - c["valor"]) >= 0.015 and not c.get("digitado")
+    if (diverge or av["nivel"] != "ok") and not c.get("visto"):  # pede um segundo toque
+        d = _ler()
+        d["cartoes"][mid]["visto"] = True
+        _gravar(d)
+        await q.answer(("As duas leituras da foto não bateram. " if diverge else f"O consumo está {av['txt']}. "
+                        if av["txt"] else "") + f"Confira no medidor: {B._fmt_br(c['valor'])}. "
+                       "Se estiver certo, toque em ✅ de novo.", show_alert=True)
         return
     if fechamento(c):  # fechamento da água: fica só no robô (a atividade do Leankeep é a da manhã)
         d = _ler()
@@ -460,6 +518,12 @@ async def _registrar(q, context, mid):
                 res = await asyncio.wait_for(asyncio.to_thread(
                     B.LK.baixar, [tarefa], uni, agora.replace(tzinfo=None), [(ex, None)], obs, [],
                     {str(tarefa): valor}, {str(tarefa): obs}, {str(tarefa): [foto]}), 240)
+                if not res.get("ja_baixadas"):  # 25/12: lê de volta o que ficou gravado
+                    try:
+                        import plano_bot
+                        c["volta"] = plano_bot._valor_medicao(await asyncio.to_thread(B.LK.medicoes, tarefa))
+                    except Exception as e:
+                        B.log.info("Consumos: não reli a medição: %s", str(e)[:100])
                 situ = "ja" if res.get("ja_baixadas") else ("ok" if res.get("fotos") else "sem_foto")
         except Exception as e:
             B.log.exception("Consumos: registro falhou")
@@ -481,6 +545,13 @@ async def _registrar(q, context, mid):
                "teste": "🧪 Teste: achei a atividade de hoje no Leankeep, mas não gravei nada."}[situ]
         if teste and situ == "sem_atividade":
             fim = "🧪 Teste: não achei essa leitura pendente hoje no Leankeep (pode já ter sido baixada). Não gravei nada."
+        if situ in ("ok", "sem_foto"):
+            v = c.get("volta")
+            B.log.info("Consumos: %s registrado pelo robô; valor relido: %s", med,
+                       "igual" if v is not None and abs(v - valor) < 0.015 else "não confirmado" if v is None else "DIFERENTE")
+            if v is not None:
+                fim += (" 🔁 Reli lá e o número está igual." if abs(v - valor) < 0.015 else
+                        f"\n🚨 <b>No Leankeep ficou {B._fmt_br(v)}</b>, diferente do confirmado. Corrijam no app.")
         d = _ler()
         d["cartoes"].pop(mid, None)
         completo = False
@@ -492,7 +563,7 @@ async def _registrar(q, context, mid):
             if velho.get("consumo") is not None and cons is not None:
                 cons = round(cons + velho["consumo"], 2)
                 dias = round(velho["consumo"] / velho["por_dia"]) if velho.get("por_dia") else dias
-            hoje[med] = {"valor": valor, "consumo": cons, "hora": f"{agora:%H:%M}", "quem": q.from_user.first_name,
+            hoje[med] = {"valor": valor, "consumo": cons, "hora": f"{agora:%H:%M}", "quem": q.from_user.first_name, "dias": dias,
                          "lk": situ in ("ok", "sem_foto") or bool(velho.get("lk")),
                          "por_dia": round(cons / dias, 2) if cons is not None and cons >= 0 and dias else None}
             completo = antes < len(MEDS) == len(hoje)
@@ -524,6 +595,8 @@ def resumo(d) -> str:
             continue
         L.append(f"{rot}: <b>{B._fmt_br(r['valor'])}</b>"
                  + (f" · consumo {B._fmt_br(r['consumo'])} {un}" if r.get("consumo") is not None else "")
+                 + (f" em {r['dias']} dias ({B._fmt_br(r['por_dia'])} por dia)" if (r.get("dias") or 1) > 1 and r.get("por_dia")
+                    else "")
                  + ("" if r.get("lk") else " · <i>só no robô</i>"))
         if nome == AGUA:
             f = (d.get("fech") or {}).get((h - timedelta(days=1)).isoformat())
