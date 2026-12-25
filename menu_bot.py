@@ -70,6 +70,7 @@ SECOES = {
         ("plano_manutencao", "📑 Plano de manutenção", None, False),
         ("testar_leituras", "📏 Consumo água/energia", "De qual mês? (número, ex.: 11) – ou sem complemento = mês passado", True),
         ("consumos", "💧 Leituras de hoje (água, energia, gás)", None, False),
+        ("conferencia", "🗂 Conferência da diretoria (Leankeep)", None, False),
         ("consumos_semana", "📊 Consumos da semana: Leankeep x GIA", None, False),
         ("nfstock", "🧾 Análise NF stock", None, False),
         ("todo", "✅ TO DO", None, False),

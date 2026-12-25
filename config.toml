@@ -90,7 +90,11 @@ responsaveis = []
 [[cobrancas]]
 nome = "Conferência da diretoria"
 apelidos = ["diretoria"]   # palavras que, ditas no grupo ("baixei o …"), indicam esta cobrança
-aviso = "18:30"            # uma mensagem só, às 18:30, no SEU privado (não vai para o grupo)
+aviso = "19:00"            # no SEU privado (não vai para o grupo)
+conferir_antes = true      # só oferece a baixa depois de conferir que as outras atividades do dia foram baixadas
+baixa_automatica = "20:00" # se você esquecer, o robô baixa sozinho a partir daqui, SÓ com as outras feitas ("" = desliga)
+# Só estas podem ser baixadas DEPOIS da diretoria (nome exato do plano no Leankeep). Qualquer outra pendente trava a baixa.
+podem_depois = ["FECHAMENTO DA LOJA", "FECHAMENTO REGISTRO GÁS", "DESLIGAMENTO DA EXAUSTÃO E INSUFLAMENTO"]
 prazo = "23:59"
 palavras = ["CONFERENCIA DA DIRETORIA"]
 excluir = []

@@ -42,6 +42,7 @@ import acsmart as ACS
 import visao as VISAO
 import consumos as CONSUMOS
 import consumos_gia as CONS_GIA
+import conf_diretoria as CONF_DIR
 from tagme import Tagme
 
 PASTA = Path(__file__).parent
@@ -459,7 +460,10 @@ async def cobrar_leankeep(context, cob, rodada):
     bot = context.bot
     if cob.get("so_gestor"):
         if rodada == 0:  # só uma mensagem, no horário do aviso, no privado do gestor
-            await cobrar_so_gestor(bot, cob)
+            if cob.get("conferir_antes"):  # 25/12: só oferece a baixa com as outras atividades feitas
+                await CONF_DIR.conferir(bot, data_ref(cob))
+            else:
+                await cobrar_so_gestor(bot, cob)
         return
     if declarada(cob) and not TESTE.get():
         log.info("Cobrança de %s não enviada: baixa declarada por %s", cob["nome"], declarada(cob)["quem"])
@@ -942,6 +946,7 @@ def envios_diarios():
     if rel_sem_cfg().get("ativo", True) and MODO == "leankeep":
         dia_txt, hora_txt = str(rel_sem_cfg().get("quando", "seg 07:30")).split()
         lst.append(("relatorio_semanal", relatorio_semanal_job, hora(hora_txt), ((DIAS[dia_txt] + 1) % 7,), 24))
+    lst += CONF_DIR.envios() if CONF_DIR.B else []
     if CFG.get("cons_chat_id") and MODO == "leankeep":  # 25/12: consumos Leankeep x GIA, toda segunda
         lst.append(("consumos_semana", CONS_GIA.job, hora("10:00"), ((DIAS["seg"] + 1) % 7,), 24))
     if sem_cfg().get("ativo", True):
@@ -3871,6 +3876,9 @@ async def ag_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             await q.answer("Essa lista é antiga. Peça de novo.", show_alert=True)
             return
+        if CONF_DIR.e_conferencia(g["plano"]):  # 25/12: a da diretoria só pelo caminho que confere as outras antes
+            await CONF_DIR.desviar(q, context.bot)
+            return
         await q.answer()
         pend = dict(g, fotos=[], pedido_por=q.from_user.id, quem=q.from_user.first_name, foto_obrig=ag_foto_obrigatoria(g["plano"], g["desc"]),
                     medidores=ag_medidores(g["plano"], g["ids"], g["desc"]), leituras={},
@@ -3949,6 +3957,9 @@ async def ag_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.edit_message_reply_markup(_ag_kb(mid, pend))
         except Exception:
             pass
+        return
+    if p[1] in ("s", "S") and not pend.get("teste") and CONF_DIR.e_conferencia(pend["plano"]):
+        await CONF_DIR.desviar(q, context.bot)  # cartão antigo, aberto antes da trava
         return
     if p[1] not in ("s", "S"):
         return
@@ -7193,6 +7204,8 @@ def montar_app(token: str) -> Application:
     CONSUMOS.registrar_handlers(app)
     CONS_GIA.setup(_sys.modules[__name__])
     CONS_GIA.registrar_handlers(app)
+    CONF_DIR.setup(_sys.modules[__name__])
+    CONF_DIR.registrar_handlers(app)
     TODO.setup(_sys.modules[__name__])
     TODO.registrar_handlers(app)
     ACS.setup(_sys.modules[__name__])
