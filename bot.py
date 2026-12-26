@@ -947,6 +947,8 @@ def envios_diarios():
         dia_txt, hora_txt = str(rel_sem_cfg().get("quando", "seg 07:30")).split()
         lst.append(("relatorio_semanal", relatorio_semanal_job, hora(hora_txt), ((DIAS[dia_txt] + 1) % 7,), 24))
     lst += CONF_DIR.envios() if CONF_DIR.B else []
+    if CFG.get("cons_chat_id"):  # 25/12: a comparação da água da noite não pôde ser feita → avisa o gestor
+        lst.append(("consumos_noite", CONSUMOS.job_noite, hora("10:30"), TODOS_DIAS, 6))
     if CFG.get("cons_chat_id") and MODO == "leankeep":  # 25/12: consumos Leankeep x GIA, toda segunda
         lst.append(("consumos_semana", CONS_GIA.job, hora("10:00"), ((DIAS["seg"] + 1) % 7,), 24))
     if sem_cfg().get("ativo", True):
@@ -994,7 +996,8 @@ async def recuperar_envios(context: ContextTypes.DEFAULT_TYPE):
 NOMES_ENVIO = {"resumo": "resumo do Leankeep", "lista_ocorrencias": "lista de pendências de ocorrências",
                "tagme_reservas": "reservas da Tagme", "lembrete_relogio": "lembrete dos relógios",
                "resumo_semanal": "resumo semanal",
-               "consumos_semana": "consumos da semana (Leankeep x GIA)"}
+               "consumos_semana": "consumos da semana (Leankeep x GIA)",
+               "consumos_noite": "água com a loja fechada"}
 
 # =====================================================================
 #  OCORRÊNCIAS: fotos/mensagens postadas num tópico viram pendências
@@ -5004,17 +5007,54 @@ def _fech_painel(pn: dict) -> tuple[list[str], list[str], list[str]]:
             ok.append("✅ As 3 manoplas azuis estão viradas para baixo (fechadas).")
         return ok, avisos, criticos
     ac, dr = pn.get("luzes_acesas") or 0, pn.get("chaves_direita") or 0
-    if ac:
-        criticos.append(f"EXAUSTÃO/INSUFLAMENTO: {ac} luz(es) vermelha(s) ACESA(S) ‼️")
-        avisos.append(f"🔴 No painel da exaustão há <b>{ac} luz(es) vermelha(s) ACESA(S)</b>: "
+    if ac:  # a posição da chave só entra como detalhe quando há luz acesa
+        ch = f", com {dr} chave(s) preta(s) para a DIREITA" if dr else ""
+        criticos.append(f"EXAUSTÃO/INSUFLAMENTO: {ac} luz(es) vermelha(s) ACESA(S){ch} ‼️")
+        avisos.append(f"🔴 No painel da exaustão há <b>{ac} luz(es) vermelha(s) ACESA(S)</b>{ch}: "
                       "algo ainda está ligado. No fechamento todas devem estar apagadas.")
-    if dr:
-        criticos.append(f"EXAUSTÃO/INSUFLAMENTO: {dr} chave(s) preta(s) para a DIREITA ‼️")
-        avisos.append(f"🔄 No painel há <b>{dr} chave(s) preta(s) para a DIREITA</b>: "
-                      "no fechamento todas devem estar para a esquerda (desligadas).")
-    if not ac and not dr:
-        ok.append("✅ Botões vermelhos apagados e chaves para a esquerda.")
+    else:
+        ok.append("✅ Luzes vermelhas apagadas: exaustão e insuflamento desligados.")
     return ok, avisos, criticos
+
+
+def _fech_problema(pn: dict, n_gas: int) -> set:
+    """O que está fora do padrão nesta leitura (vazio = tudo certo)."""
+    if pn.get("gas"):
+        return ({"aberta"} if pn.get("registros_abertos") else
+                {"faltam"} if (pn.get("registros_fechados") or 0) < n_gas else set())
+    # 25/12 (Pedro): quem manda é a LUZ. Apagada = desligado; "chave para a direita" com a luz apagada é erro de leitura.
+    if pn.get("luzes_acesas"):
+        return {"luz"}
+    return set() if pn.get("luzes_apagadas") else {"luz_nao_vista"}
+
+
+async def _fech_reconferir(foto: bytes, r: dict) -> tuple[dict, bool]:
+    """25/12: achou algo fora do padrão? Lê de novo com outro modelo e, se não baterem, uma terceira vez. Vale a maioria.
+    Devolve (painel, confirmado). Sem maioria (faltou leitura) = não confirmado: pede conferência, sem sirene."""
+    n = int(rel_cfg().get("fech_gas_registros", 3))
+    visto = _fech_problema(r["painel"], n)
+    if not visto:
+        return r["painel"], True
+    outras, ruins = [], list(visto - {"luz_nao_vista"})
+    for evitar, tag in ((r.get("_modelo") or "flash", "relogio2"), ("", "relogio")):
+        try:
+            p = await asyncio.wait_for(VISAO.conferir_painel(foto, r["tipo"], evitar, tag), 75)
+        except Exception as e:
+            log.info("Fechamento: releitura falhou: %s", str(e)[:100])
+            p = None
+        if p is None:
+            continue
+        agora_visto = _fech_problema(p, n)
+        if set(ruins) & agora_visto:  # o MESMO problema em duas leituras
+            log.info("Fechamento: problema confirmado na releitura")
+            return p, True
+        ruins += agora_visto - {"luz_nao_vista"}
+        if not agora_visto:
+            outras.append(p)
+    if len(outras) == 2:
+        log.info("Fechamento: a 1ª leitura estava errada; duas releituras no padrão")
+        return outras[0], True
+    return r["painel"], False
 
 
 async def _fech_visao(context, msgs: list):
@@ -5028,7 +5068,10 @@ async def _fech_visao(context, msgs: list):
         for m in list(msgs)[:10]:
             try:
                 f = await context.bot.get_file(m.photo[-1].file_id)
-                r = await VISAO.ler_relogio(bytes(await f.download_as_bytearray()))
+                dados = bytes(await f.download_as_bytearray())
+                r = await VISAO.ler_relogio(dados)
+                if r and r.get("painel"):
+                    r["painel"], r["certo"] = await _fech_reconferir(dados, r)
             except Exception:
                 r = None
             if r is None:
@@ -5052,6 +5095,12 @@ async def _fech_visao(context, msgs: list):
                           "nome": quem, "em": datetime.now(FUSO).isoformat(), "lido": True}
             gravar(ARQ_FECH_PERG, dict(list(pergs.items())[-60:]))
             ok, avisos, criticos = _fech_painel(r["painel"])
+            if not r.get("certo", True):  # só uma leitura viu problema: sem sirene, mas alguém tem que olhar
+                ok, criticos = [], []
+                avisos = ["🔎 <b>Fiquei em dúvida nesta foto.</b> Confiram ali no local: " + (
+                    "as 3 manoplas azuis viradas para baixo?" if r["tipo"] == "gas" else
+                    "as luzes vermelhas do painel estão todas apagadas?")
+                    + " Se puder, mandem outra foto mais de perto."]
             L = ["<b>Registro de gás</b>" if r["tipo"] == "gas" else "<b>Exaustão e insuflamento</b>"] + ok + avisos
             dia = None
             if r.get("dia"):
@@ -5191,7 +5240,15 @@ async def fech_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
         return
-    dia = datetime.strptime(escolha, "%Y%m%d").date()
+    dia = datetime.strptime(escolha.lstrip("C"), "%Y%m%d").date()
+    if not escolha.startswith("C") and abs((datetime.now(FUSO).date() - dia).days) > 1:
+        # 25/12: toque sem querer no ano errado ia para o histórico como relógio errado: confirma antes
+        await q.edit_message_text(limpar_texto(
+            f"📅 {esc(quem)}, o relógio da foto mostra mesmo <b>{dia:%d/%m/%Y}</b>?\nHoje é {datetime.now(FUSO):%d/%m/%Y}."),
+            parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(f"Sim, mostra {dia:%d/%m/%Y}", callback_data=f"fr|{pid}|C{dia:%Y%m%d}")],
+                [InlineKeyboardButton("⬅️ Voltar", callback_data=f"fr|{pid}|manual")]]))
+        return
     pergs.pop(pid, None)
     gravar(ARQ_FECH_PERG, pergs)
     try:

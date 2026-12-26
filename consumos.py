@@ -42,7 +42,7 @@ GIA = {"Água (m³)": 28573.40, "Energia (kWh)": 1797567.09, "Gás cozinha (m³)
 ORDEM_GIA = ["Energia (kWh)", "Gás cozinha (m³)", "Gás ar cond. (m³)", "Água (m³)"]  # ordem das colunas da GIA
 DIA_TABELA = "2026-11-27"  # data da tabela em [baixa_telegram.leitura_inicial]
 AGUA = "Água (m³)"
-VAZAMENTO = 0.5              # m³ com a loja fechada (do fechamento à abertura): acima disso, avisa
+ABERTURA_ATE = 11            # foto da água depois desta hora já tem consumo do dia: não serve para comparar a noite
 _FILA = asyncio.Lock()       # uma foto por vez (o plano grátis do Gemini limita por minuto)
 _GRAVANDO = asyncio.Lock()   # uma baixa por vez (dois toques não registram em dobro)
 _LK_LIDO: dict = {}
@@ -148,8 +148,78 @@ def _dia_fech(c) -> str:
 
 def _noite(d, c):
     """Consumo de água com a loja fechada: abertura de hoje menos o fechamento de ontem."""
+    if _quando(c).hour >= ABERTURA_ATE:
+        return None
     f = (d.get("fech") or {}).get((_quando(c).date() - timedelta(days=1)).isoformat())
     return round(c["valor"] - f["valor"], 2) if f and c.get("valor") is not None else None
+
+
+def _noite_dia(d, dia: date):
+    """(diferença, leitura do fechamento, leitura da abertura) da noite que terminou em `dia`; None = falta uma delas."""
+    f = (d.get("fech") or {}).get((dia - timedelta(days=1)).isoformat())
+    a = (d.get("abre") or {}).get(dia.isoformat())
+    return (round(a["valor"] - f["valor"], 2), f, a) if f and a else None
+
+
+async def alertar_noite(bot, dia: date):
+    """25/12 (Pedro): QUALQUER diferença da água entre o fechamento e a abertura vira alerta no grupo e no privado.
+    Roda quando qualquer uma das duas é confirmada, então vale também se o fechamento for confirmado só de manhã."""
+    d = _ler()
+    r = _noite_dia(d, dia)
+    if not r:
+        return
+    n, f, a = r
+    antes = (d.get("noite") or {}).get(dia.isoformat())
+    if antes == n or (antes is None and n == 0):
+        if antes is None:
+            d.setdefault("noite", {})[dia.isoformat()] = n
+            _gravar(d)
+        return
+    ont = dia - timedelta(days=1)
+    det = (f"Fechamento ({ont:%d/%m}, foto das {f['hora']}): <b>{B._fmt_br(f['valor'])}</b>\n"
+           f"Abertura ({dia:%d/%m}, foto das {a['hora']}): <b>{B._fmt_br(a['valor'])}</b>")
+    if n > 0:
+        txt = (f"🚨 <b>ALERTA: a água correu com a loja fechada</b>\n\n{det}\n"
+               f"Diferença: <b>{B._fmt_br(n)} m³</b> ({f'{round(n * 1000):,}'.replace(',', '.')} litros)"
+               + "\n\n<b>Possível vazamento.</b> Verifiquem agora: torneiras, descargas, bebedouros, máquinas de gelo e de "
+                 "lavar, boias das caixas d'água.\n<i>Se alguém usou água depois da foto do fechamento ou antes da foto "
+                 "da abertura, respondam aqui.</i>")
+    elif n < 0:
+        txt = (f"⚠️ <b>Água: a abertura está MENOR que o fechamento</b>\n\n{det}\n\nO medidor não volta: uma das duas "
+               "leituras está errada, e assim não dá para saber se há vazamento. Confiram as fotos.")
+    else:
+        txt = f"✅ <b>Água: leitura corrigida</b>\n\n{det}\n\nSem diferença com a loja fechada. Podem desconsiderar o alerta."
+    ok = 0
+    for chat, top in ((B.CFG.get("cons_chat_id"), int(B.CFG.get("cons_topico_id") or 0) or None),
+                      (B.CFG.get("gestor_chat_id"), None)):
+        if chat:
+            try:
+                ok += await B.enviar(bot, chat, txt, message_thread_id=top) is not None
+            except Exception as e:
+                B.log.warning("Consumos: alerta da água não saiu para um dos chats: %s", str(e)[:120])
+    if ok:
+        d = _ler()
+        d.setdefault("noite", {})[dia.isoformat()] = n
+        d["noite"] = dict(sorted(d["noite"].items())[-120:])
+        _gravar(d)
+
+
+async def job_noite(context):
+    """10:30: se a comparação da noite não pôde ser feita, avisa o gestor (sem alerta não quer dizer sem vazamento)."""
+    g, dia = B.CFG.get("gestor_chat_id"), datetime.now(B.FUSO).date()
+    d = _ler()
+    if not g or not B.CFG.get("cons_chat_id") or B.CFG.get("cons_teste") or _noite_dia(d, dia):
+        return
+    ont = dia - timedelta(days=1)
+    falta = ([f"a leitura do fechamento de {ont:%d/%m}"] if not (d.get("fech") or {}).get(ont.isoformat()) else []) + (
+        [f"a leitura da abertura de {dia:%d/%m}"] if not (d.get("abre") or {}).get(dia.isoformat()) else [])
+    L = ["💧 <b>Não consegui verificar vazamento de água nesta noite.</b>", "", "Falta " + " e ".join(falta) + "."]
+    for c in (d.get("cartoes") or {}).values():
+        if c.get("med") == AGUA and c.get("valor") is not None and (
+                _dia_fech(c) == ont.isoformat() if fechamento(c) else _quando(c).date() == dia):
+            L.append(f"Há uma foto do {'fechamento' if fechamento(c) else 'dia'} lida como {B._fmt_br(c['valor'])}, mas "
+                     "ninguém confirmou o número no grupo.")
+    await B.enviar(context.bot, g, "\n".join(L))
 
 
 def _historico(d, med) -> list[float]:
@@ -187,6 +257,14 @@ def avaliar(d, med, valor) -> dict:
     if r["por_dia"] > 1.25 * max(hist) or r["por_dia"] < 0.75 * min(hist):
         return dict(r, nivel="atencao", txt=("acima" if q > 1 else "abaixo") + " dos últimos 14 dias")
     return r
+
+
+def _avaliar_cartao(d, c) -> dict:
+    """Fechamento confirmado só de manhã, depois da abertura: é normal ser menor ou igual à última leitura."""
+    ant, dia = anterior(c["med"])
+    if fechamento(c) and ant is not None and dia > _dia_fech(c) and c.get("valor") is not None and 0 <= ant - c["valor"] <= 60:
+        return {"nivel": "ok", "txt": ""}
+    return avaliar(d, c["med"], c["valor"])
 
 
 # ------------------------------------------------------------------ que medidor é
@@ -252,8 +330,8 @@ def _texto(d, c) -> str:
             cons = round(c["valor"] - ant, 2)
             quando = f"{date.fromisoformat(dia):%d/%m}" if dia else "tabela inicial"
             L.append(f"Consumo: <b>{B._fmt_br(cons)}</b> {INFO[med][3]} (desde {quando}: {B._fmt_br(ant)})")
-            av = avaliar(d, med, c["valor"])
-            if av.get("normal") and av["dias"] >= 1:
+            av = _avaliar_cartao(d, c)
+            if av.get("normal") and av.get("dias", 0) >= 1:
                 L.append(f"Por dia: <b>{B._fmt_br(av['por_dia'])}</b> (normal: {B._fmt_br(av['normal'])})")
             if av["txt"]:
                 L.append(("🚨 <b>Não bate:</b> " if av["nivel"] == "grave" else "⚠️ <b>Confira:</b> ") + av["txt"] + ".")
@@ -269,7 +347,7 @@ def _texto(d, c) -> str:
             n = _noite(d, c)
             if n is not None:
                 L.append(f"Com a loja fechada: <b>{B._fmt_br(n)}</b> m³"
-                         + (" ⚠️ <b>possível vazamento ou torneira aberta</b>" if n > VAZAMENTO else
+                         + (" 🚨 <b>possível vazamento</b>" if n > 0 else
                             " ⚠️ <b>menor que o fechamento: confira</b>" if n < 0 else ""))
         ja = (d.get("fech") or {}).get(_dia_fech(c)) if fechamento(c) else (d.get("reg") or {}).get(datetime.now(B.FUSO).date().isoformat(), {}).get(med)
         if ja:
@@ -454,17 +532,23 @@ async def _registrar(q, context, mid):
         await q.answer("Falta o medidor ou o número.", show_alert=True)
         return
     ant, dia = anterior(c["med"])
-    av = avaliar(_ler(), c["med"], c["valor"])
+    av = _avaliar_cartao(_ler(), c)
     if av["nivel"] == "grave" and not _gestor(q.from_user.id):
         await q.answer(f"Não registrei: {av['txt']}. Confira o medidor e corrija o número. "
                        "Se estiver certo mesmo, só o gestor pode confirmar.", show_alert=True)
         return
     diverge = c.get("lido2") is not None and abs(c["lido2"] - c["valor"]) >= 0.015 and not c.get("digitado")
+    nt = _noite(_ler(), c) if c["med"] == AGUA and not fechamento(c) else None
+    if nt and not diverge and av["nivel"] == "ok":
+        av = dict(av, nivel="atencao", txt=f"{B._fmt_br(abs(nt))} m³ " + ("acima" if nt > 0 else "ABAIXO") + " do fechamento")
+        rot = "A leitura está "
+    else:
+        rot = "O consumo está "
     if (diverge or av["nivel"] != "ok") and not c.get("visto"):  # pede um segundo toque
         d = _ler()
         d["cartoes"][mid]["visto"] = True
         _gravar(d)
-        await q.answer(("As duas leituras da foto não bateram. " if diverge else f"O consumo está {av['txt']}. "
+        await q.answer(("As duas leituras da foto não bateram. " if diverge else f"{rot}{av['txt']}. "
                         if av["txt"] else "") + f"Confira no medidor: {B._fmt_br(c['valor'])}. "
                        "Se estiver certo, toque em ✅ de novo.", show_alert=True)
         return
@@ -481,8 +565,10 @@ async def _registrar(q, context, mid):
         await q.edit_message_text(B.limpar_texto(
             f"<b>💧 Água, fechamento de {date.fromisoformat(_dia_fech(c)):%d/%m}: {B._fmt_br(c['valor'])}</b> m³\n"
             + ("Teste: não guardei nada." if teste else
-               "Guardada no robô. De manhã eu comparo com a abertura para ver o consumo com a loja fechada.")),
+               "Guardada no robô. De manhã eu comparo com a abertura: qualquer diferença vira alerta de vazamento.")),
             parse_mode=ParseMode.HTML)
+        if not teste:
+            await alertar_noite(context.bot, date.fromisoformat(_dia_fech(c)) + timedelta(days=1))
         return
     if _GRAVANDO.locked():
         await q.answer("Estou registrando outra leitura. Toque de novo em alguns segundos.", show_alert=True)
@@ -557,6 +643,10 @@ async def _registrar(q, context, mid):
                         f"\n🚨 <b>No Leankeep ficou {B._fmt_br(v)}</b>, diferente do confirmado. Corrijam no app.")
         d = _ler()
         d["cartoes"].pop(mid, None)
+        if med == AGUA and not teste and _quando(c).hour < ABERTURA_ATE:  # vale mesmo se já baixaram pelo app
+            d.setdefault("abre", {})[_quando(c).date().isoformat()] = {"valor": valor, "hora": f"{_quando(c):%H:%M}",
+                                                                       "quem": q.from_user.first_name}
+            d["abre"] = dict(sorted(d["abre"].items())[-120:])
         completo = False
         if not (teste or situ == "ja"):
             hoje = d.setdefault("reg", {}).setdefault(agora.date().isoformat(), {})
@@ -579,6 +669,8 @@ async def _registrar(q, context, mid):
             await q.edit_message_text(B.limpar_texto(linha + "\n" + fim), parse_mode=ParseMode.HTML)
         except Exception:
             pass
+        if med == AGUA and not teste:
+            await alertar_noite(context.bot, _quando(c).date())
         if completo:
             await B.enviar(context.bot, c["chat"], resumo(d),
                            message_thread_id=q.message.message_thread_id if q.message.is_topic_message else None)
@@ -602,10 +694,12 @@ def resumo(d) -> str:
                     else "")
                  + ("" if r.get("lk") else " · <i>só no robô</i>"))
         if nome == AGUA:
-            f = (d.get("fech") or {}).get((h - timedelta(days=1)).isoformat())
-            if f:
-                n = round(r["valor"] - f["valor"], 2)
-                L.append(f"   com a loja fechada: <b>{B._fmt_br(n)}</b> m³" + (" ⚠️ possível vazamento" if n > VAZAMENTO else ""))
+            nt = _noite_dia(d, h)
+            if nt:
+                L.append(f"   com a loja fechada: <b>{B._fmt_br(nt[0])}</b> m³" + (
+                    " 🚨 possível vazamento" if nt[0] > 0 else " ⚠️ menor que o fechamento: confiram" if nt[0] < 0 else " ✅"))
+            else:
+                L.append("   <i>com a loja fechada: não deu para comparar</i>")
         ult = [reg[k][nome]["por_dia"] for k in sorted(reg) if k < h.isoformat() and nome in reg[k] and reg[k][nome].get("por_dia")][-7:]
         if len(ult) >= 3:
             L.append(f"   <i>média recente: {B._fmt_br(sum(ult) / len(ult))} {un} por dia</i>")

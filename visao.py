@@ -193,10 +193,13 @@ P_RELOGIO = """Foto do FECHAMENTO de um restaurante. Primeiro classifique em "ti
 Depois, leia sem adivinhar:
 1) DATA do relógio de LED: os números PEQUENOS da linha de baixo, em cima de DIA, MÊS e ANO. IGNORE a hora (números
    grandes) e a temperatura. Se a data não estiver nítida, legivel = false.
-2) Só em "exaustao": dos botões redondos vermelhos (normalmente 5), quantos estão ACESOS (brilhando, com luz própria) e
-   quantos APAGADOS (vermelho fosco, só refletindo a luz do ambiente). Das chaves pretas com risco branco (normalmente
-   4), quantas apontam para a ESQUERDA (inclusive para cima à esquerda) e quantas para a DIREITA. Ignore a fechadura
-   pequena da lateral.
+2) Só em "exaustao": olhe SOMENTE a caixa bege com a etiqueta "SEQUÊNCIA DE PARTIDA". IGNORE as outras caixas ao lado
+   (BOQUETA, FOGÃO, CHAPA, com a marca MELTING): elas têm chaves e uma luzinha vermelha próprias, que não contam. Dos botões redondos vermelhos (normalmente 5), quantos estão ACESOS e quantos APAGADOS.
+   Este é o item MAIS IMPORTANTE. Aceso é inconfundível: luz vermelha MUITO FORTE, com clarão em volta e o centro quase
+   branco. Vermelho fosco, mesmo vivo ou com um reflexo pequeno da lâmpada do teto, é APAGADO. Das chaves pretas com risco branco (normalmente
+   4), veja para onde vai o RISCO BRANCO: ESQUERDA = a ponta de cima do risco fica à esquerda do centro da chave, como "\\"
+   (10 a 11 horas de um relógio); DIREITA = a ponta de cima fica à direita, como "/" (1 a 2 horas). A sombra da chave na
+   caixa e a etiqueta "LIGA" embaixo dela não dizem a posição. Ignore a fechadura pequena da lateral.
 3) Só em "gas": das 3 manoplas azuis grandes, quantas estão FECHADAS (para baixo, atravessadas em relação ao cano) e
    quantas ABERTAS (alinhadas ao cano). Ignore a alavanca pequena perto do manômetro.
 JSON: {"tipo": "exaustao"|"gas"|"outro", "tem_relogio": true/false, "legivel": true/false, "dia": int|null,
@@ -223,7 +226,7 @@ async def ler_relogio(foto: bytes) -> dict | None:
             return {"outro": True}
     else:
         return {"outro": True}
-    r = {"tipo": tipo, "painel": painel}
+    r = {"tipo": tipo, "painel": painel, "_modelo": (_MODELO_OK or [""])[0]}
     try:
         d, m, a = int(j["dia"]), int(j["mes"]), int(j["ano"])
         a += 2000 if a < 100 else 0
@@ -233,6 +236,39 @@ async def ler_relogio(foto: bytes) -> dict | None:
     except Exception:
         pass
     return r
+
+
+# 25/12: na foto certa do Rinaldo o robô viu "1 chave para a direita". Agora nada vira alerta com uma leitura só.
+P_CONF_EXAUSTAO = """Nesta foto há uma CAIXA BEGE com a etiqueta "SEQUÊNCIA DE PARTIDA 1-2-3-4". Olhe só essa caixa e ignore
+as outras caixas da parede. Ela tem 4 chaves pretas redondas, cada uma com um RISCO BRANCO, ao lado dos números 1º, 2º, 3º
+e 4º, e 5 botões vermelhos grandes.
+MAIS IMPORTANTE, os 5 botões vermelhos: "aceso" emite luz MUITO FORTE, com clarão em volta e o centro quase branco, é
+inconfundível; vermelho fosco, mesmo vivo ou com um reflexo pequeno da lâmpada do teto, é "apagado". Conte cada um.
+Depois, para CADA chave, compare a ponta de CIMA do risco branco com o centro da chave: à esquerda do centro (como "\\") =
+"esquerda"; à direita do centro (como "/") = "direita"; não dá para ver = "nao_vi". Sombra e etiqueta não contam.
+JSON: {"chave_1": "...", "chave_2": "...", "chave_3": "...", "chave_4": "...", "luzes_acesas": int|null,
+"luzes_apagadas": int|null}."""
+
+P_CONF_GAS = """Nesta foto há um cano AMARELO de gás com MANOPLAS AZUIS compridas (normalmente 3; uma pode estar perto da borda
+da foto ou meio escondida). Para cada manopla azul grande, da esquerda para a direita, diga a posição: "fechada" =
+atravessada em relação ao cano (para baixo, se o cano é horizontal); "aberta" = no mesmo sentido do cano; "nao_vi".
+Ignore a alavanca pequena perto do manômetro. JSON: {"manoplas": ["...", "..."]}."""
+
+
+async def conferir_painel(foto: bytes, tipo: str, evitar: str = "", tag: str = "relogio2") -> dict | None:
+    """Leitura independente, peça por peça. Mesmo formato do 'painel' de ler_relogio; None = não deu para ler."""
+    j = await perguntar(foto, P_CONF_GAS if tipo == "gas" else P_CONF_EXAUSTAO, tag=tag, evitar=evitar)
+    if not j:
+        return None
+    if tipo == "gas":
+        v = [str(x).lower() for x in (j.get("manoplas") or [])]
+        fe, ab = v.count("fechada"), v.count("aberta")
+        return {"gas": True, "registros_fechados": fe, "registros_abertos": ab} if fe or ab else None
+    v = [str(j.get(f"chave_{i}") or "").lower() for i in range(1, 5)]
+    ac, ap = j.get("luzes_acesas"), j.get("luzes_apagadas")
+    if not isinstance(ac, int) or not (ac or ap):
+        return None  # não viu as luzes: não serve para desmentir nem para confirmar
+    return {"luzes_acesas": ac, "luzes_apagadas": ap, "chaves_esquerda": v.count("esquerda"), "chaves_direita": v.count("direita")}
 
 
 # ------------------------------------------------------------------ medidores (água / gás / energia)
