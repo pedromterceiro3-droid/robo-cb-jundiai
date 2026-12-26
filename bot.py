@@ -3756,6 +3756,20 @@ def ag_ultima_leitura(medidor: str):
     return {"valor": ini, "em": ""} if ini else None
 
 
+def ag_incoerente(med: str, v: float) -> str:
+    """26/12: mesma trava do grupo de Consumos (Leankeep, GIA e últimos 14 dias). "" = pode usar."""
+    if med not in CONSUMOS.INFO:
+        return ""
+    av = CONSUMOS.avaliar(CONSUMOS._ler(), med, v)
+    return av["txt"] if av["nivel"] == "grave" else ""
+
+
+async def ag_alertar_incoerente(bot, med: str, v: float, motivo: str, quem: str):
+    if CFG.get("gestor_chat_id"):
+        await enviar(bot, CFG["gestor_chat_id"], f"🚨 <b>Leitura incoerente, não aceitei</b>\n\n{esc(med)}: <b>{_fmt_br(v)}</b> "
+                     f"(por {esc(quem)}, em Baixar atividades)\nMotivo: {motivo}.")
+
+
 def _ag_n_fotos(p: dict) -> int:
     return len(p.get("fotos", [])) + sum(len(v) for v in (p.get("fotos_med") or {}).values())
 
@@ -3795,7 +3809,7 @@ def _ag_texto(p: dict, quem: str = "") -> str:
     if len(p["desc"]) > 15:
         L.append(f"• … e mais {len(p['desc']) - 15}")
     if p.get("medidores"):
-        L += ["", "<b>Leituras</b> (digite igual à tabela, ex.: <code>1.770.510,25</code>)"]
+        L += ["", "<b>Leituras</b> (digite com ponto no milhar, vírgula e 2 casas)"]
         for m in (x["nome"] for x in p["medidores"]):
             v = (p.get("leituras") or {}).get(m)
             if v:
@@ -3851,7 +3865,7 @@ _AG_PEDIDOS = {
           "No celular: toque no clipe 📎 (ou na câmera) e escolha a foto.", "Mande a foto"),
     "o": ("✍️ {nome}, escreva a observação <b>respondendo esta mensagem</b>.", "Escreva a observação"),
     "l": ("🔢 {nome}, digite a leitura de <b>{med}</b> <b>respondendo esta mensagem</b>.\n"
-          "Igual à tabela, ex.: <code>1.770.510,25</code>", "Ex.: 1.770.510,25"),
+          "Última leitura: <code>{ex}</code> (use o mesmo formato)", "Ex.: {ex}"),
 }
 
 
@@ -3908,6 +3922,10 @@ async def ag_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.answer("O número lido é MENOR que a última leitura: confira e digite o número certo.",
                            show_alert=True)
             return
+        motivo = ag_incoerente(med, sug["valor"])
+        if motivo:
+            await q.answer(f"Não aceitei: o número {motivo}. Digite o número certo em 🔢."[:195], show_alert=True)
+            return
         txt = _fmt_br(sug["valor"])
         pend.setdefault("leituras", {})[med] = {"texto": txt, "valor": sug["valor"], "consumo": sug.get("consumo"),
                                                 "lida_na_foto": True}
@@ -3932,7 +3950,9 @@ async def ag_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ff = _ag_falta_foto(pend)
             de = f" de <b>{esc(ff)}</b>" if isinstance(ff, str) else ""
         modelo, dica = _AG_PEDIDOS[p[1]]
-        txt = modelo.format(nome=_mencao_usuario(q.from_user), med=esc(falta or ""), de=de)
+        ex = CONSUMOS.exemplo(falta)
+        dica = dica.format(ex=ex)
+        txt = modelo.format(nome=_mencao_usuario(q.from_user), med=esc(falta or ""), de=de, ex=ex)
         try:
             pm = await context.bot.send_message(chat, limpar_texto(txt), parse_mode=ParseMode.HTML,
                                                 message_thread_id=top, reply_to_message_id=int(mid),
@@ -3971,7 +3991,7 @@ async def ag_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     falta = _ag_proximo_medidor(pend)
     if falta:
-        await q.answer(f"🔢 Falta a leitura de {falta}. Responda a mensagem com o número (ex.: 1.770.510,25).",
+        await q.answer(f"🔢 Falta a leitura de {falta}. Responda a mensagem com o número (ex.: {CONSUMOS.exemplo(falta)}).",
                        show_alert=True)
         return
     ff = _ag_falta_foto(pend)
@@ -4111,9 +4131,12 @@ async def _ag_ler_medidor(bot, chat, mid, med, fid):
     try:
         f = await bot.get_file(fid)
         foto = bytes(await f.download_as_bytearray())
-        ult = ag_ultima_leitura(med)
-        ant = _num_br(ult["valor"]) if ult and isinstance(ult.get("valor"), str) else (ult or {}).get("valor")
-        r = await VISAO.ler_medidor(foto, med, ant)
+        if med in CONSUMOS.INFO:
+            r = await CONSUMOS.sugerir_leitura(foto, med)  # 26/12: relê até bater
+        else:
+            ult = ag_ultima_leitura(med)
+            ant = _num_br(ult["valor"]) if ult and isinstance(ult.get("valor"), str) else (ult or {}).get("valor")
+            r = await VISAO.ler_medidor(foto, med, ant)
         if not r:
             return
         d = ler(ARQ_AG, {})
@@ -4191,8 +4214,8 @@ async def ag_resposta(update: Update, context) -> bool:
             if not med:
                 break
             if not _RE_LEITURA.match(n):
-                erros.append(f"<b>{esc(n)}</b> não está no formato da tabela. Digite assim: <code>1.770.510,25</code> "
-                             "(ponto no milhar, vírgula e 2 casas).")
+                erros.append(f"<b>{esc(n)}</b> não está no formato da tabela. Digite assim: "
+                             f"<code>{CONSUMOS.exemplo(med)}</code> (ponto no milhar, vírgula e 2 casas).")
                 break
             v = _num_br(n)
             ult = ag_ultima_leitura(med)
@@ -4200,6 +4223,12 @@ async def ag_resposta(update: Update, context) -> bool:
             if ant is not None and v < ant:
                 erros.append(f"{esc(med)}: <b>{esc(n)}</b> é menor que a última leitura (<b>{_fmt_br(ant)}</b>). "
                              "Confira o número.")
+                break
+            motivo = ag_incoerente(med, v)
+            if motivo:
+                erros.append(f"{esc(med)}: não aceitei <b>{esc(n)}</b>. O número {motivo}. Confira no medidor. Se estiver "
+                             "certo mesmo, mande a foto no grupo de Consumos e digite lá, para o gestor liberar.")
+                await ag_alertar_incoerente(context.bot, med, v, motivo, msg.from_user.first_name if msg.from_user else "")
                 break
             pend.setdefault("leituras", {})[med] = {"texto": n, "valor": v,
                                                     "consumo": round(v - ant, 2) if ant is not None else None}

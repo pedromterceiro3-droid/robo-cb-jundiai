@@ -312,7 +312,33 @@ Se um dígito estiver coberto ou borrado e não der para ter certeza, legivel = 
 JSON: {{"tipo": "agua"|"energia"|"gas"|"outro", "local": "cozinha"|"ar"|null (só para gás, pela etiqueta ou marca),
 "legivel": true/false, "inteiros": "só dígitos pretos"|null, "decimais": "só dígitos vermelhos"|null,
 "linhas": ["linha 1","linha 2","linha 3"]|null (só para energia), "grandeza": "kWh"|"kVAh"|"kVARh"|null (só energia),
-"certeza": "alta"|"media"|"baixa"}}."""
+"certeza": "alta"|"media"|"baixa", "visor": [y_min, x_min, y_max, x_max] (retângulo só dos dígitos do visor, de 0 a 1000)
+|null}}."""
+
+
+def realcar(foto: bytes, visor=None, modo: int = 1) -> bytes:
+    """26/12: a mesma foto preparada de outro jeito para uma nova leitura: recorte ampliado do visor (se o modelo disse
+    onde ele está) e, no modo 2, com mais contraste."""
+    import io
+    from PIL import Image, ImageEnhance, ImageOps
+    im = Image.open(io.BytesIO(foto)).convert("RGB")
+    try:
+        y0, x0, y1, x1 = (min(max(float(v), 0), 1000) / 1000 for v in visor)
+        if x1 - x0 > 0.02 and y1 - y0 > 0.01:
+            fx, fy = (x1 - x0) * 0.5, max((y1 - y0) * 0.9, 0.04)  # folga: o retângulo pode vir um pouco torto
+            W, H = im.size
+            im = im.crop((int(max(x0 - fx, 0) * W), int(max(y0 - fy, 0) * H), int(min(x1 + fx, 1) * W), int(min(y1 + fy, 1) * H)))
+    except Exception:
+        pass
+    f = min(1600 / max(im.size), 4)
+    if f > 1.05:
+        im = im.resize((round(im.width * f), round(im.height * f)), Image.LANCZOS)
+    if modo == 2:
+        im = ImageOps.autocontrast(im, cutoff=1, preserve_tone=True)  # mantém a cor: o vermelho mostra a casa decimal
+    im = ImageEnhance.Sharpness(ImageEnhance.Contrast(im).enhance(1.15)).enhance(1.6)
+    b = io.BytesIO()
+    im.save(b, "JPEG", quality=92)
+    return b.getvalue()
 
 
 def _juntar_linhas(j: dict) -> dict:

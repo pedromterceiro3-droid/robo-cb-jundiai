@@ -230,32 +230,67 @@ def _historico(d, med) -> list[float]:
     return (HIST_GIA.get(med, []) + robo)[-14:]
 
 
+def exemplo(med) -> str:
+    """26/12 (Pedro): o exemplo tem o formato do PRÓPRIO medidor (a última leitura dele)."""
+    v = anterior(med)[0] if med in INFO else None
+    return B._fmt_br(v) if v is not None else "28.573,40"
+
+
+def ler_numero(txt: str):
+    """Aceita 1.798.478,81 · 1798478,81 · 28.585,0 (o hidrômetro só tem 1 casa). Sem vírgula, não adivinha."""
+    t = re.sub(r"\s|m³|m3|kwh", "", txt or "", flags=re.I)
+    return B._num_br(t) if re.fullmatch(r"(?:\d{1,3}(?:\.\d{3})+|\d+),\d{1,2}", t) else None
+
+
+def _na_gia(d, med, normal):
+    """(dia, valor) do último lançamento da GIA que o robô conhece. Lançamento absurdo não serve de referência."""
+    g = B.CONS_GIA.dados_gia(d)
+    ant, desde = anterior(med)
+    hoje = datetime.now(B.FUSO).date().isoformat()
+    for dia in sorted((x for x in g if x <= hoje), reverse=True)[:7]:
+        v = g[dia].get(med)
+        if v is None:
+            continue
+        folga = 3 * (normal or 0) * (abs((date.fromisoformat(dia) - date.fromisoformat(desde)).days) + 1 if desde else 7)
+        if ant is None or abs(v - ant) <= max(folga, 1):
+            return dia, v
+    return None, None
+
+
 def avaliar(d, med, valor) -> dict:
-    """Compara com os outros dias. nivel: ok | atencao | grave (grave não registra sem o gestor)."""
+    """Compara com o que já está no Leankeep, na GIA e com os últimos 14 dias.
+    nivel: ok | atencao (pede 2º toque) | grave (incoerente: ninguém registra, só depois de liberado pelo gestor)."""
     ant, desde = anterior(med)
     if ant is None or valor is None:
         return {"nivel": "ok", "txt": ""}
+    hoje = datetime.now(B.FUSO).date()
     cons = round(valor - ant, 2)
-    dias = max((datetime.now(B.FUSO).date() - date.fromisoformat(desde)).days, 0) if desde else 1
+    dias = max((hoje - date.fromisoformat(desde)).days, 0) if desde else 1
     hist = _historico(d, med)
     normal = median(hist) if hist else None
+    un = INFO[med][3]
     r = {"cons": cons, "dias": dias, "por_dia": round(cons / max(dias, 1), 2), "normal": normal, "nivel": "ok", "txt": ""}
     # o número é de OUTRO medidor? (em 15/12 a água foi lançada no gás do ar)
     for m in INFO:
         a = anterior(m)[0]
         if m != med and a and 0 <= valor - a <= a * 0.003 and not 0 <= cons <= ant * 0.02:
-            return dict(r, nivel="grave", txt=f"este número parece ser de {INFO[m][1].split(' ', 1)[1]}")
+            return dict(r, nivel="grave", txt=f"parece ser do medidor de {INFO[m][1].split(' ', 1)[1]}")
     if cons < 0:
-        return dict(r, nivel="grave", txt=f"é MENOR que a última leitura ({B._fmt_br(ant)})")
-    if not normal or dias == 0:  # 2ª leitura no mesmo dia: só não pode passar de um dia inteiro
-        if normal and cons > 1.7 * max(hist):
-            return dict(r, nivel="grave", txt="subiu demais para o mesmo dia")
-        return r
-    q = r["por_dia"] / normal
-    if q > 3 or (q < 0.1 and med != AGUA):
-        return dict(r, nivel="grave", txt=("muito acima" if q > 3 else "muito abaixo") + " dos outros dias")
-    if r["por_dia"] > 1.25 * max(hist) or r["por_dia"] < 0.75 * min(hist):
-        return dict(r, nivel="atencao", txt=("acima" if q > 1 else "abaixo") + " dos últimos 14 dias")
+        return dict(r, nivel="grave", txt=f"é MENOR que a última leitura registrada ({B._fmt_br(ant)}"
+                                          + (f", de {date.fromisoformat(desde):%d/%m})" if desde else ")"))
+    gd, gv = _na_gia(d, med, normal)
+    if gv is not None and gd < hoje.isoformat() and valor < gv - 0.05:
+        return dict(r, nivel="grave", txt=f"é MENOR que o lançado na GIA em {date.fromisoformat(gd):%d/%m} ({B._fmt_br(gv)})")
+    if normal and cons > 1.6 * max(hist) * max(dias, 1):
+        return dict(r, nivel="grave", txt=f"daria {B._fmt_br(r['por_dia'])} {un} por dia, e o maior dos últimos 14 dias foi "
+                                          f"{B._fmt_br(max(hist))}")
+    if normal and dias and r["por_dia"] < 0.5 * min(hist):
+        return dict(r, nivel="grave", txt=f"daria só {B._fmt_br(r['por_dia'])} {un} por dia, e o menor dos últimos 14 dias foi "
+                                          f"{B._fmt_br(min(hist))}")
+    if gv is not None and gd == hoje.isoformat() and dias and abs(valor - gv) > 0.05:
+        return dict(r, nivel="atencao", txt=f"diferente do lançado hoje na GIA ({B._fmt_br(gv)})")
+    if normal and dias and (r["por_dia"] > 1.25 * max(hist) or r["por_dia"] < 0.75 * min(hist)):
+        return dict(r, nivel="atencao", txt=("acima" if r["por_dia"] > normal else "abaixo") + " dos últimos 14 dias")
     return r
 
 
@@ -264,7 +299,44 @@ def _avaliar_cartao(d, c) -> dict:
     ant, dia = anterior(c["med"])
     if fechamento(c) and ant is not None and dia > _dia_fech(c) and c.get("valor") is not None and 0 <= ant - c["valor"] <= 60:
         return {"nivel": "ok", "txt": ""}
-    return avaliar(d, c["med"], c["valor"])
+    av = avaliar(d, c["med"], c["valor"])
+    if av["nivel"] != "grave" and c["med"] == AGUA and not fechamento(c):
+        n = _noite(d, c)
+        if n is not None and n < 0:  # o medidor não volta
+            f = d["fech"][(_quando(c).date() - timedelta(days=1)).isoformat()]
+            av = dict(av, nivel="grave", txt=f"é MENOR que o fechamento de ontem ({B._fmt_br(f['valor'])})")
+    return av
+
+
+def bloqueio(d, c) -> str:
+    """Motivo da trava, ou "" se pode registrar. O gestor libera UM número específico, não o cartão."""
+    if not c.get("med") or c.get("valor") is None:
+        return ""
+    av = _avaliar_cartao(d, c)
+    return av["txt"] if av["nivel"] == "grave" and c.get("liberado") != c["valor"] else ""
+
+
+async def alertar_incoerente(bot, mid):
+    """Alguém DIGITOU um número incoerente: não registra e alerta no grupo e no privado (uma vez por número)."""
+    d = _ler()
+    c = (d.get("cartoes") or {}).get(str(mid))
+    motivo = bloqueio(d, c) if c else ""
+    if not motivo or c.get("alertado") == c["valor"]:
+        return
+    c["alertado"] = c["valor"]
+    _gravar(d)
+    med, quem = INFO[c["med"]][1], B.esc(c.get("por") or "alguém")
+    corpo = (f"{med}: <b>{B._fmt_br(c['valor'])}</b> {INFO[c['med']][3]} ({'lido na foto ' + str(c['iguais']) + ' vezes' if c.get('firme') and not c.get('digitado') else 'digitado por ' + quem})\n"
+             f"Motivo: {motivo}.")
+    await B.enviar(bot, c["chat"], f"🚨 <b>LEITURA NÃO REGISTRADA</b>\n\n{corpo}\n\nConfiram no medidor e corrijam em 🔢. "
+                   "Se o número estiver certo mesmo, só o gestor libera.", reply_to_message_id=int(mid),
+                   message_thread_id=c.get("top"))
+    if B.CFG.get("gestor_chat_id"):
+        v = round(c["valor"] * 100)
+        await B.enviar(bot, B.CFG["gestor_chat_id"], f"🚨 <b>Consumos: leitura incoerente, não registrei</b>\n\n{corpo}\n\n"
+                       "Só libere se tiver visto a foto do medidor.", reply_markup=Kb([
+                           [Bt("🔓 Está certo, liberar este número", callback_data=f"cs|L|{mid}|{v}")],
+                           [Bt("⛔ Manter bloqueado", callback_data=f"cs|K|{mid}|{v}")]]))
 
 
 # ------------------------------------------------------------------ que medidor é
@@ -322,6 +394,9 @@ def _texto(d, c) -> str:
     if c.get("valor") is None:
         L.append(f"⚠️ O painel está mostrando <b>{B.esc(c['tela'])}</b>, e a leitura é em <b>kWh</b>. "
                  "Mude para kWh e mande outra foto." if c.get("tela") else
+                 (f"Li a foto {len(c['lidos'])} vezes e os números não bateram ("
+                  + ", ".join(B._fmt_br(x) for x in dict.fromkeys(c["lidos"])) + "). <b>Não vou chutar.</b> Toque em 🔢 e digite, "
+                  "ou mande outra foto mais de perto e sem reflexo.") if len(c.get("lidos") or []) > 1 else
                  "Não consegui ler o número com certeza. Toque em 🔢 e digite, ou mande outra foto mais de perto.")
     else:
         L.append(f"Leitura: <b>{B._fmt_br(c['valor'])}</b> {INFO[med][3]}")
@@ -334,14 +409,16 @@ def _texto(d, c) -> str:
             if av.get("normal") and av.get("dias", 0) >= 1:
                 L.append(f"Por dia: <b>{B._fmt_br(av['por_dia'])}</b> (normal: {B._fmt_br(av['normal'])})")
             if av["txt"]:
-                L.append(("🚨 <b>Não bate:</b> " if av["nivel"] == "grave" else "⚠️ <b>Confira:</b> ") + av["txt"] + ".")
+                L.append(("🔓 <b>Liberado pelo gestor:</b> " if c.get("liberado") == c["valor"] else "🚨 <b>Não vou registrar:</b> o número ")
+                         + av["txt"] + "." if av["nivel"] == "grave" else "⚠️ <b>Confira:</b> " + av["txt"] + ".")
         if c.get("digitado"):
             L.append("✍️ Número digitado.")
-        elif c.get("lido2") is not None:
-            L.append("🔎 Duas leituras da foto: iguais." if abs(c["lido2"] - c["valor"]) < 0.015 else
-                     f"⚠️ <b>As duas leituras da foto não bateram:</b> {B._fmt_br(c['valor'])} e {B._fmt_br(c['lido2'])}. "
-                     "Olhe o medidor e, se precisar, corrija em 🔢.")
-        elif "lido2" in c:
+        elif c.get("firme"):
+            L.append(f"🔎 Li a foto {len(c['lidos'])} vezes e o número se repetiu {c['iguais']}. Pode ser consumo fora do normal "
+                     "de verdade: vejam se há vazamento ou algo ligado.")
+        elif c.get("iguais", 0) >= 2:
+            L.append(f"🔎 Li a foto {len(c['lidos'])} vezes: {c['iguais']} leituras iguais.")
+        else:
             L.append("🔎 Só consegui ler a foto uma vez: confira os números.")
         if med == AGUA and not fechamento(c):
             n = _noite(d, c)
@@ -352,7 +429,8 @@ def _texto(d, c) -> str:
         ja = (d.get("fech") or {}).get(_dia_fech(c)) if fechamento(c) else (d.get("reg") or {}).get(datetime.now(B.FUSO).date().isoformat(), {}).get(med)
         if ja:
             L.append(f"ℹ️ Já registrada às {ja['hora']}: {B._fmt_br(ja['valor'])}.")
-        L += ["", "O número está igual ao do medidor?"]
+        L += ["", "Confiram no medidor e digitem o número certo em 🔢." if bloqueio(d, c) else
+              "O número está igual ao do medidor?"]
     return teste + "\n".join([f"<b>{L[0]}</b>"] + L[1:])
 
 
@@ -360,7 +438,7 @@ def _kb(c, mid):
     if not c.get("med"):
         return _kb_meds(mid, voltar=False)
     ls = []
-    if c.get("valor") is not None:
+    if c.get("valor") is not None and not bloqueio(_ler(), c):
         ls.append([Bt("✅ Confirmar fechamento" if fechamento(c) else "✅ Registrar no Leankeep", callback_data=f"cs|r|{mid}")])
     if c["med"] == AGUA:
         ls.append([Bt("☀️ É da abertura" if fechamento(c) else "🌙 É do fechamento", callback_data=f"cs|t|{mid}")])
@@ -411,12 +489,91 @@ async def on_mensagem(update: Update, context) -> bool:
     return False
 
 
+# (o que evitar, tag, preparo da foto): modelos e imagens diferentes, para uma leitura não repetir o erro da outra
+_TENTATIVAS = [("", "medidor", 0), ("OUTRO", "medidor2", 0), ("lite", "medidor", 1), ("flash", "medidor2", 1), ("lite", "medidor", 2)]
+
+
+async def ler_ate_bater(dados: bytes, legenda: str, coerente, med_fixo=None, no_meio=None) -> dict:
+    """26/12 (Pedro): relê a foto até duas leituras COERENTES darem o mesmo número (até 5 tentativas).
+    O número esperado NUNCA vai para o modelo: ele leria o que a gente quer ver. Se a foto dá sempre o mesmo número fora
+    da curva, para de insistir: pode ser o consumo de verdade (ex.: vazamento), e aí quem decide é gente.
+    coerente(med, valor) -> bool. Devolve {j, med, valor, lidos, iguais, firme}."""
+    j1, med, lidos, visor = None, med_fixo, [], None
+    fim = lambda v, n, firme=False: {"j": j1, "med": med, "valor": v, "lidos": [x[1] for x in lidos], "iguais": n, "firme": firme}
+    for i, (evitar, tag, modo) in enumerate(_TENTATIVAS):
+        if i == 2 and no_meio:
+            await no_meio()
+        if evitar == "OUTRO":
+            evitar = (j1 or {}).get("_modelo") or "flash"
+        foto = dados
+        if modo:
+            try:
+                foto = await asyncio.to_thread(B.VISAO.realcar, dados, visor, modo)
+            except Exception as e:
+                B.log.info("Consumos: não preparei a foto: %s", str(e)[:80])
+        dica = legenda if not (modo and visor and med) else f"recorte do visor do medidor: {re.sub(r'[()]', '', med)}"
+        try:
+            j = await asyncio.wait_for(B.VISAO.qual_medidor(foto, dica, tag=tag, evitar=evitar), 75)
+        except Exception as e:
+            B.log.info("Consumos: leitura %s falhou: %s", i + 1, str(e)[:100])
+            j = None
+        if i == 0:
+            j1 = j
+            if j and not med_fixo and ((j.get("tipo") == "outro" and not _pela_legenda(legenda)) or j.get("tela_errada")):
+                med = identificar(j, legenda)[0]
+                return fim(None, 0)
+        if not j:
+            continue
+        j1 = j1 or j
+        visor = visor or j.get("visor")
+        if modo and visor and med or med_fixo:  # no recorte não aparece a etiqueta: vale o medidor já identificado
+            m = med
+            v = (B.VISAO.casar_leitura(j, anterior(m)[0]) or {}).get("valor") if j.get("legivel") and j.get("tipo") != "outro" else None
+        else:
+            m, v = identificar(j, re.sub(r"\d{1,3}(?:\.\d{3})*,\d{2}\b", "", legenda))
+            med = med or m
+        if m is None or v is None:
+            continue
+        lidos.append((m, round(v, 2)))
+        n = {x: lidos.count(x) for x in lidos}
+        top = max(n.values())
+        lider = [x for x in n if n[x] == top]
+        if len(lider) == 1 and top >= 2:
+            m, v = lider[0]
+            if coerente(m, v):
+                med = m
+                return fim(v, top)
+            if top >= 3:  # três leituras iguais e fora da curva
+                med = m
+                return fim(v, top, True)
+    if not lidos:
+        return fim(None, 0)
+    n = {x: lidos.count(x) for x in lidos}
+    top = max(n.values())
+    lider = [x for x in n if n[x] == top]
+    if len(lider) == 1 and (top >= 2 or len(lidos) == 1):
+        med = lider[0][0]
+        return fim(lider[0][1], top)
+    med = med or lidos[0][0]
+    return fim(None, top)  # cada leitura deu um número: não chuta
+
+
+async def sugerir_leitura(foto: bytes, med: str) -> dict | None:
+    """Mesma releitura para a foto mandada em "Baixar atividades"."""
+    r = await ler_ate_bater(foto, med, lambda m, v: avaliar(_ler(), m, v)["nivel"] != "grave", med_fixo=med)
+    if r["valor"] is None:
+        return None
+    ant = anterior(med)[0]
+    return {"valor": r["valor"], "consumo": round(r["valor"] - ant, 2) if ant is not None else None,
+            "certeza": "alta" if r["iguais"] > 1 else "media", "confere": avaliar(_ler(), med, r["valor"])["nivel"] != "grave"}
+
+
 async def _foto(bot, msg):
     try:
         async with _FILA:
             fid = msg.photo[-1].file_id if msg.photo else msg.document.file_id
             legenda = msg.caption or ""
-            j = None
+            j, r = None, {"med": None, "valor": None, "lidos": [], "iguais": 0, "firme": False}
             try:
                 await asyncio.wait_for(asyncio.to_thread(_atualizar_do_leankeep), 90)
             except Exception as e:
@@ -426,22 +583,29 @@ async def _foto(bot, msg):
                 dados = bytes(await f.download_as_bytearray())
                 if B.CONS_GIA.parece_print(msg) and await B.CONS_GIA.ler_print(bot, msg, dados):
                     return  # 25/12: print da tela da GIA
-                j = await B.VISAO.qual_medidor(dados, legenda)
-            med, valor = identificar(j, legenda)
-            lido2 = None
-            if med and valor is not None and j:  # 25/12: segunda leitura independente (outro modelo)
-                try:
-                    j2 = await asyncio.wait_for(B.VISAO.qual_medidor(
-                        dados, legenda, tag="medidor2", evitar=j.get("_modelo") or "flash"), 75)
-                    if j2 and j2.get("legivel") and j2.get("tipo") == j.get("tipo"):
-                        lido2 = (B.VISAO.casar_leitura(j2, anterior(med)[0]) or {}).get("valor")
-                except Exception as e:
-                    B.log.info("Consumos: segunda leitura falhou: %s", str(e)[:100])
+                quando = msg.date.astimezone(B.FUSO).isoformat(timespec="minutes")
+
+                def coerente(m, v):
+                    return not bloqueio(_ler(), {"med": m, "valor": v, "quando": quando})
+
+                async def relendo():
+                    await B.reagir(bot, msg, "👀")
+                r = await ler_ate_bater(dados, legenda, coerente, no_meio=relendo)
+                j = r["j"]
+                B.log.info("Consumos: foto lida %s vez(es), %s igual(is)%s", len(r["lidos"]), r["iguais"],
+                           ", firme fora da curva" if r["firme"] else "")
+            m = re.search(r"\d{1,3}(?:\.\d{3})*,\d{2}\b", legenda)
+            med, valor = r["med"] or _pela_legenda(legenda), r["valor"]
+            if m:  # quem mandou escreveu o número: vale o que a pessoa digitou
+                valor = B._num_br(m.group(0))
+                med = med or identificar(None, legenda)[0]
             if j and j.get("tipo") == "outro" and not med:
                 await B.reagir(bot, msg, "🤔")
                 return  # não é medidor: não polui o tópico
-            c = {"chat": msg.chat.id, "foto": fid, "med": med,
-                 "quando": msg.date.astimezone(B.FUSO).isoformat(timespec="minutes"), "valor": valor, "lido2": lido2, "de": msg.from_user.id if msg.from_user else 0,
+            na_legenda = bool(m)
+            c = {"por": msg.from_user.first_name if msg.from_user else "", "digitado": na_legenda,
+                 "top": msg.message_thread_id if msg.is_topic_message else None, "chat": msg.chat.id, "foto": fid, "med": med,
+                 "quando": msg.date.astimezone(B.FUSO).isoformat(timespec="minutes"), "valor": valor, "lidos": r["lidos"], "iguais": r["iguais"], "firme": r["firme"] and not m, "de": msg.from_user.id if msg.from_user else 0,
                  "tela": str((j or {}).get("tela_errada") or "")[:10]}
             m = await B.enviar(bot, msg.chat.id, _texto(_ler(), c), reply_to_message_id=msg.message_id,
                                message_thread_id=msg.message_thread_id if msg.is_topic_message else None)
@@ -451,6 +615,8 @@ async def _foto(bot, msg):
             d.setdefault("cartoes", {})[str(m.message_id)] = c
             _gravar(d)
             await bot.edit_message_reply_markup(msg.chat.id, m.message_id, reply_markup=_kb(c, m.message_id))
+            if na_legenda or c["firme"]:
+                await alertar_incoerente(bot, m.message_id)
     except Exception:
         B.log.exception("Consumos: foto não processada")
 
@@ -461,13 +627,23 @@ async def _numero(bot, msg, alvo) -> bool:
     c = (d.get("cartoes") or {}).get(str(mid))
     if not c:
         return False
-    n = msg.text.strip().replace(" ", "")
-    if not B._RE_LEITURA.match(n):
-        await B.enviar(bot, msg.chat.id, "⚠️ Digite igual à tabela, com ponto no milhar e 2 casas depois da vírgula. "
-                                         "Ex.: <code>1.770.510,25</code>", reply_to_message_id=msg.message_id,
-                       message_thread_id=msg.message_thread_id if msg.is_topic_message else None)
+    top = msg.message_thread_id if msg.is_topic_message else None
+    v = ler_numero(msg.text)
+    if v is None:
+        m = await B.enviar(bot, msg.chat.id, f"⚠️ Não entendi o número. Digite com a vírgula, no formato deste medidor. "
+                                             f"Ex.: <code>{exemplo(c.get('med'))}</code>",
+                           reply_to_message_id=msg.message_id, message_thread_id=top)
+        if m is not None:
+            c.setdefault("avisos", []).append(m.message_id)
+            _gravar(d)
         return True
-    c["valor"], c["digitado"] = B._num_br(n), True
+    for a in c.pop("avisos", []):  # o aviso de formato some quando o número certo chega
+        try:
+            await bot.delete_message(msg.chat.id, a)
+        except Exception:
+            pass
+    c["valor"], c["digitado"], c["top"] = v, True, top
+    c["por"] = msg.from_user.first_name if msg.from_user else ""
     c.pop("visto", None)
     if alvo in (d.get("pedidos") or {}):
         d["pedidos"].pop(alvo)
@@ -476,8 +652,9 @@ async def _numero(bot, msg, alvo) -> bool:
         except Exception:
             pass
     _gravar(d)
-    await B.reagir(bot, msg, "👍")
+    await B.reagir(bot, msg, "🤔" if bloqueio(d, c) else "👍")
     await _redesenhar(bot, d, mid)
+    await alertar_incoerente(bot, mid)
     return True
 
 
@@ -487,6 +664,25 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
     p = q.data.split("|")
     acao, mid = p[1], p[2]
     d = _ler()
+    if acao in ("L", "K"):  # resposta do gestor ao alerta de número incoerente
+        if not _gestor(q.from_user.id):
+            await q.answer("Só o gestor pode liberar.", show_alert=True)
+            return
+        c = (d.get("cartoes") or {}).get(mid)
+        if not c or c.get("valor") is None or round(c["valor"] * 100) != int(p[3]):
+            await q.answer("Esse número já foi corrigido ou resolvido no grupo.", show_alert=True)
+            await q.edit_message_reply_markup(None)
+            return
+        if acao == "L":
+            c["liberado"], c["visto"] = c["valor"], True
+            _gravar(d)
+            await _redesenhar(context.bot, d, mid)
+        await q.answer("Liberado" if acao == "L" else "Continua bloqueado")
+        await q.edit_message_text(B.limpar_texto(
+            f"<b>{INFO[c['med']][1]}: {B._fmt_br(c['valor'])}</b>\n" + (
+                "🔓 Liberado por você. Falta tocar em ✅ no cartão do grupo para registrar." if acao == "L" else
+                "⛔ Bloqueado. Nada foi registrado; esperando o número certo no grupo.")), parse_mode=ParseMode.HTML)
+        return
     c = (d.get("cartoes") or {}).get(mid)
     if not c:
         await q.answer("Este cartão já foi resolvido. Se precisar, mande a foto de novo.", show_alert=True)
@@ -516,10 +712,10 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif acao == "n":
         await q.answer()
         m = await context.bot.send_message(
-            c["chat"], f"🔢 {B._mencao_usuario(q.from_user)}, digite a leitura <b>respondendo esta mensagem</b>.\n"
-                       "Ex.: <code>1.770.510,25</code>", parse_mode=ParseMode.HTML, reply_to_message_id=int(mid),
+            c["chat"], f"🔢 {B._mencao_usuario(q.from_user)}, digite a leitura de <b>{INFO[c['med']][1] if c.get('med') else 'este medidor'}</b> "
+                       f"<b>respondendo esta mensagem</b>.\nÚltima leitura: <code>{exemplo(c['med'])}</code> (use o mesmo formato)", parse_mode=ParseMode.HTML, reply_to_message_id=int(mid),
             message_thread_id=q.message.message_thread_id if q.message.is_topic_message else None,
-            reply_markup=ForceReply(selective=True, input_field_placeholder="Ex.: 1.770.510,25"))
+            reply_markup=ForceReply(selective=True, input_field_placeholder=f"Ex.: {exemplo(c['med'])}"))
         d.setdefault("pedidos", {})[str(m.message_id)] = mid
         _gravar(d)
     elif acao == "r":
@@ -533,11 +729,11 @@ async def _registrar(q, context, mid):
         return
     ant, dia = anterior(c["med"])
     av = _avaliar_cartao(_ler(), c)
-    if av["nivel"] == "grave" and not _gestor(q.from_user.id):
-        await q.answer(f"Não registrei: {av['txt']}. Confira o medidor e corrija o número. "
-                       "Se estiver certo mesmo, só o gestor pode confirmar.", show_alert=True)
+    if bloqueio(_ler(), c):  # vale para todos, inclusive o gestor: ele libera pelo alerta no privado
+        await q.answer(f"Não registrei: o número {av['txt']}. Digite o número certo em 🔢."[:195], show_alert=True)
+        await _redesenhar(context.bot, _ler(), mid)
         return
-    diverge = c.get("lido2") is not None and abs(c["lido2"] - c["valor"]) >= 0.015 and not c.get("digitado")
+    diverge = not c.get("digitado") and c.get("iguais", 0) < 2  # uma leitura só: pede um segundo toque
     nt = _noite(_ler(), c) if c["med"] == AGUA and not fechamento(c) else None
     if nt and not diverge and av["nivel"] == "ok":
         av = dict(av, nivel="atencao", txt=f"{B._fmt_br(abs(nt))} m³ " + ("acima" if nt > 0 else "ABAIXO") + " do fechamento")
@@ -548,7 +744,7 @@ async def _registrar(q, context, mid):
         d = _ler()
         d["cartoes"][mid]["visto"] = True
         _gravar(d)
-        await q.answer(("As duas leituras da foto não bateram. " if diverge else f"{rot}{av['txt']}. "
+        await q.answer(("Só consegui ler a foto uma vez. " if diverge else f"{rot}{av['txt']}. "
                         if av["txt"] else "") + f"Confira no medidor: {B._fmt_br(c['valor'])}. "
                        "Se estiver certo, toque em ✅ de novo.", show_alert=True)
         return
