@@ -43,6 +43,7 @@ import visao as VISAO
 import consumos as CONSUMOS
 import consumos_gia as CONS_GIA
 import conf_diretoria as CONF_DIR
+import ultimo_aviso as ULTIMO
 from tagme import Tagme
 
 PASTA = Path(__file__).parent
@@ -513,7 +514,9 @@ async def cobrar_leankeep(context, cob, rodada):
     if m is not None:
         MSG_COBRANCA[m.message_id] = CFG["cobrancas"].index(cob)
     if CFG.get("copiar_cobrancas_gestor", True) and CFG.get("gestor_chat_id") and not TESTE.get():
-        await enviar(bot, CFG["gestor_chat_id"], texto, reply_markup=kb_reenviar(cob))
+        execs = sorted({e for a in ativs for e in a.executores}) if rodada == 1 else []
+        await enviar(bot, CFG["gestor_chat_id"], texto + (f"\n\nResponsáveis no Leankeep: {esc(', '.join(execs[:12]))}" if execs else ""),
+                     reply_markup=kb_reenviar(cob))
     if rodada == 1 and not TESTE.get():
         registrar_atrasadas(cob, data_ref(cob), ativs)
 
@@ -947,6 +950,7 @@ def envios_diarios():
         dia_txt, hora_txt = str(rel_sem_cfg().get("quando", "seg 07:30")).split()
         lst.append(("relatorio_semanal", relatorio_semanal_job, hora(hora_txt), ((DIAS[dia_txt] + 1) % 7,), 24))
     lst += CONF_DIR.envios() if CONF_DIR.B else []
+    lst += ULTIMO.envios()  # 26/12: 10 min antes do prazo, com o botão "Eu fiz"
     if CFG.get("cons_chat_id"):  # 25/12: a comparação da água da noite não pôde ser feita → avisa o gestor
         lst.append(("consumos_noite", CONSUMOS.job_noite, hora("10:30"), TODOS_DIAS, 6))
     if CFG.get("cons_chat_id") and MODO == "leankeep":  # 25/12: consumos Leankeep x GIA, toda segunda
@@ -3463,6 +3467,9 @@ async def conferir_baixa(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if dcfg().get("ativo", True):  # confia na equipe agora e confere depois, em silêncio
         for cob, _ in faltando:
             declarar(cob, msg.from_user.full_name if msg.from_user else quem, "escreveu no grupo")
+            # sem dizer qual nem responder à cobrança, só vale se houver uma única em aberto
+            if len(faltando) == 1 or cobrancas_citadas(texto) or (alvo and alvo.message_id in MSG_COBRANCA):
+                ULTIMO.anotar(cob, msg.from_user, texto, "escreveu no grupo")
         await agradecer_lk(context.bot, msg, [c for c, _ in faltando])
         return
     await enviar(context.bot, msg.chat.id, texto_faltam_baixas(quem, faltando),
@@ -3665,7 +3672,9 @@ def ag_cfg() -> dict:
 async def _ag_pendentes(cob=None) -> list:
     """Pendentes de hoje (de uma cobrança ou da agenda toda), agrupadas por plano."""
     if cob:
-        ativs = await buscar_pendentes(cob.get("palavras"), data_ref(cob), cob.get("excluir"))
+        dr = data_ref(cob)
+        ativs = [a for a in await asyncio.wait_for(asyncio.to_thread(LK.pendentes, dr, dr, CFG.get("unidade")), 180)
+                 if bate(a, cob)]
     else:
         h = hoje()
         ativs = await asyncio.wait_for(asyncio.to_thread(LK.pendentes, h, h, CFG.get("unidade")), 180)
@@ -3887,6 +3896,9 @@ async def ag_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await ag_listar(context.bot, chat, top, cob, responder_a=q.message.message_id)
         return
     d = ler(ARQ_AG, {})
+    if p[1] == "e":  # 26/12: "Eu fiz", no último aviso
+        await ULTIMO.eu_fiz(q, context.bot, d, p)
+        return
     if p[1] == "p":  # escolheu o plano: mensagem de conferência (foto respondendo, opcional)
         try:
             g = d["listas"][p[2]][int(p[3])]
@@ -3911,6 +3923,10 @@ async def ag_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
     pend = (d.get("pend") or {}).get(mid)
     if not pend:
         await q.answer("Essa baixa já foi feita ou cancelada.")
+        return
+    if pend.get("fiz") and q.from_user.id != pend.get("pedido_por"):
+        await q.answer(f"Só {pend.get('quem') or 'quem tocou'} pode responder aqui. Se foi você que fez, toque no botão do aviso.",
+                       show_alert=True)
         return
     if p[1] == "v":  # 19/12: usar a leitura que o robô leu na foto
         med = _ag_proximo_medidor(pend)
@@ -3968,7 +3984,13 @@ async def ag_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if p[1] == "x":
         d["pend"].pop(mid, None)
         gravar(ARQ_AG, d)
-        await q.answer("Cancelado.")
+        await q.answer("Nada foi baixado." if pend.get("fiz") else "Cancelado.")
+        if pend.get("fiz"):
+            try:
+                await q.message.delete()
+                return
+            except Exception:
+                pass
         try:
             await q.edit_message_reply_markup(None)
         except Exception:
@@ -4070,7 +4092,13 @@ async def ag_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         gravar(ARQ_AG, d)
         log.exception("Baixa pelo Telegram falhou")
         await enviar(context.bot, chat, f"⚠️ Não consegui baixar <b>{esc(_ag_nome(pend['plano']))}</b> no Leankeep.\n"
-                                        f"<i>{esc(str(e)[:250])}</i>", message_thread_id=top, reply_markup=_ag_kb(mid))
+                                        f"<i>{esc(str(e)[:250])}</i>", message_thread_id=top,
+                     reply_markup=None if pend.get("fiz") else _ag_kb(mid))
+        if pend.get("fiz"):  # devolve os botões ao cartão da pessoa, para tentar de novo
+            try:
+                await q.edit_message_reply_markup(ULTIMO.teclado(mid, len(pend["ids"])))
+            except Exception:
+                pass
         return
     d = ler(ARQ_AG, {})
     (d.get("pend") or {}).pop(mid, None)
@@ -4098,6 +4126,8 @@ async def ag_botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text(limpar_texto(txt), parse_mode=ParseMode.HTML)
     except Exception:
         await enviar(context.bot, chat, txt, message_thread_id=top)
+    if pend.get("fiz"):
+        await ULTIMO.contar_ao_gestor(context.bot, pend, quem, len(res.get("baixadas", [])))
     try:
         await reagir(context.bot, q.message, lk_agr_cfg().get("reacao", "👏"))
     except Exception:
@@ -4357,6 +4387,7 @@ async def botao_baixa(update: Update, context: ContextTypes.DEFAULT_TYPE):
             bx_marcar(cob, acao, quem, tudo=not pend)  # vale o dia todo: não responde de novo
         if pend and dcfg().get("ativo", True):
             declarar(cob, quem, "botão Baixa realizada")
+            ULTIMO.anotar(cob, u, "", "botão Baixa realizada")
             await enviar(context.bot, chat,
                          f"✅ <b>{esc(cob['nome'])}</b>\n\n{_mencao_usuario(u)} confirmou a baixa. Valeu!\n"
                          f"<i>O site do Leankeep demora a atualizar: vou conferir mais tarde, sem cobrar o grupo.</i>",
@@ -4383,6 +4414,7 @@ async def botao_baixa(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif acao == "p":
         await q.answer("Anotado: baixa pendente.")
         registrar_resposta(cob, quem, "pendente")
+        ULTIMO.esquecer(cob)
         await enviar(context.bot, chat,
                      f"⏳ <b>{esc(cob['nome'])}</b>\n\n{_mencao_usuario(u)} informou que a baixa está "
                      f"<b>pendente</b>. Prazo: {esc(txt_prazo(cob))}.",
@@ -7291,6 +7323,7 @@ def montar_app(token: str) -> Application:
     CONS_GIA.setup(_sys.modules[__name__])
     CONS_GIA.registrar_handlers(app)
     CONF_DIR.setup(_sys.modules[__name__])
+    ULTIMO.setup(_sys.modules[__name__])
     CONF_DIR.registrar_handlers(app)
     TODO.setup(_sys.modules[__name__])
     TODO.registrar_handlers(app)

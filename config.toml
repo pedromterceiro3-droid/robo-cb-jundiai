@@ -18,12 +18,14 @@ resumo_diario = "07:00"
 
 # 2º aviso: quantos minutos ANTES do prazo (0 = desligado)
 aviso_antes_prazo_min = 30
+ultimo_aviso_min = 10      # último aviso, com o botão "Eu fiz" nas atividades sem foto (0 = desliga)
+baixa_auto_min = 5         # 5 min antes: baixa sozinho o que alguém avisou que fez (sem aviso, não baixa; 0 = desliga)
 
 # Copiar cada cobrança também no privado do gestor
 copiar_cobrancas_gestor = true
 
 # Palavras que, escritas no tópico Leankeep diário, fazem o robô conferir a baixa no Leankeep
-palavras_baixa = ["baixei", "baixado", "baixada", "baixamos", "feito", "concluído", "concluída", "finalizado", "pronto", "realizado"]
+palavras_baixa = ["baixei", "baixado", "baixada", "baixamos", "feito", "feita", "concluído", "concluída", "finalizado", "pronto", "realizado"]
 
 # Trechos removidos do fim das descrições do Leankeep (ex.: " - JUN")
 remover_sufixos = [" - JUN"]
@@ -398,6 +400,7 @@ foto_obrigatoria = [
   "Insuflamento",
   "Fechamento da loja",
   "Fechamento registro gás",
+  "QGBT",
 ]
 
 # Planos em que a pessoa precisa DIGITAR a leitura (formato da tabela: 1.770.510,25)
