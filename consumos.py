@@ -42,6 +42,7 @@ GIA = {"Água (m³)": 28573.40, "Energia (kWh)": 1797567.09, "Gás cozinha (m³)
 ORDEM_GIA = ["Energia (kWh)", "Gás cozinha (m³)", "Gás ar cond. (m³)", "Água (m³)"]  # ordem das colunas da GIA
 DIA_TABELA = "2026-11-27"  # data da tabela em [baixa_telegram.leitura_inicial]
 AGUA = "Água (m³)"
+ESPERA_ALBUM = 4             # segundos para chegarem todas as fotos do álbum antes de decidir
 ABERTURA_ATE = 11            # foto da água depois desta hora já tem consumo do dia: não serve para comparar a noite
 _FILA = asyncio.Lock()       # uma foto por vez (o plano grátis do Gemini limita por minuto)
 _GRAVANDO = asyncio.Lock()   # uma baixa por vez (dois toques não registram em dobro)
@@ -493,7 +494,38 @@ async def on_mensagem(update: Update, context) -> bool:
 _TENTATIVAS = [("", "medidor", 0), ("OUTRO", "medidor2", 0), ("lite", "medidor", 1), ("flash", "medidor2", 1), ("lite", "medidor", 2)]
 
 
-async def ler_ate_bater(dados: bytes, legenda: str, coerente, med_fixo=None, no_meio=None) -> dict:
+# 27/12 (Pedro): as fotos do QGBT (tensão, corrente, fator de potência) são do mesmo painel da energia, mas a equipe
+# lança à mão. O robô não registra nem comenta.
+_QGBT = re.compile(r"\b(QGBT|FASES?|TENSAO|TENSOES|CORRENTES?|FATOR DE POTENCIA)\b")
+ENERGIA = "Energia (kWh)"
+_ALBUNS: dict = {}  # álbum -> True se alguma legenda ou foto dele é do QGBT
+
+
+def eh_qgbt(legenda: str) -> bool:
+    return bool(_QGBT.search(B.normalizar(legenda or "")))
+
+
+def tela_do_qgbt(j) -> bool:
+    """No kWh, só a 3ª linha tem ponto (17 / 9942 / 6.050). Tensão, corrente e FP têm ponto já na 1ª ou na 2ª."""
+    ls = [str(x) for x in ((j or {}).get("linhas") or [])]
+    return (j or {}).get("tipo") == "energia" and len(ls) == 3 and any(re.search(r"\d[.,]\d", x) for x in ls[:2])
+
+
+def energia_ja_lida() -> bool:
+    """A leitura de energia de hoje já foi registrada pelo robô ou baixada direto no Leankeep? (roda em thread)"""
+    h = datetime.now(B.FUSO).date().isoformat()
+    if ((_ler().get("reg") or {}).get(h) or {}).get(ENERGIA, {}).get("lk") or anterior(ENERGIA)[1] == h:
+        return True
+    if B.MODO != "leankeep":
+        return False
+    try:
+        return B.CONS_CORR._achar(h, ENERGIA)[0] is not None
+    except Exception as e:
+        B.log.warning("Consumos: não vi se a energia já foi baixada: %s", str(e)[:120])
+        return False
+
+
+async def ler_ate_bater(dados: bytes, legenda: str, coerente, med_fixo=None, no_meio=None, pular=None) -> dict:
     """26/12 (Pedro): relê a foto até duas leituras COERENTES darem o mesmo número (até 5 tentativas).
     O número esperado NUNCA vai para o modelo: ele leria o que a gente quer ver. Se a foto dá sempre o mesmo número fora
     da curva, para de insistir: pode ser o consumo de verdade (ex.: vazamento), e aí quem decide é gente.
@@ -517,6 +549,10 @@ async def ler_ate_bater(dados: bytes, legenda: str, coerente, med_fixo=None, no_
         except Exception as e:
             B.log.info("Consumos: leitura %s falhou: %s", i + 1, str(e)[:100])
             j = None
+        if pular and j:
+            motivo = await pular(j)
+            if motivo:
+                return dict(fim(None, 0), pular=motivo)
         if i == 0:
             j1 = j
             if j and not med_fixo and ((j.get("tipo") == "outro" and not _pela_legenda(legenda)) or j.get("tela_errada")):
@@ -535,6 +571,10 @@ async def ler_ate_bater(dados: bytes, legenda: str, coerente, med_fixo=None, no_
         if m is None or v is None:
             continue
         lidos.append((m, round(v, 2)))
+        if pular and m == ENERGIA and len(lidos) > 1:  # duas leituras muito longe do acumulado: é outra tela do painel
+            ant = anterior(ENERGIA)[0]
+            if ant and all(x[0] == ENERGIA and not ant * 0.5 <= x[1] <= ant * 2 for x in lidos):
+                return dict(fim(None, 0), pular="outra tela do painel")
         n = {x: lidos.count(x) for x in lidos}
         top = max(n.values())
         lider = [x for x in n if n[x] == top]
@@ -570,7 +610,17 @@ async def sugerir_leitura(foto: bytes, med: str) -> dict | None:
 
 async def _foto(bot, msg):
     try:
+        alb = getattr(msg, "media_group_id", None)
+        if alb:
+            _ALBUNS[alb] = _ALBUNS.get(alb, False) or eh_qgbt(msg.caption)
+            while len(_ALBUNS) > 50:
+                _ALBUNS.pop(next(iter(_ALBUNS)))
+            await asyncio.sleep(ESPERA_ALBUM)  # a legenda pode estar em qualquer foto do álbum
         async with _FILA:
+            if eh_qgbt(msg.caption) or (alb and _ALBUNS.get(alb)):
+                B.log.info("Consumos: foto do QGBT, ignorada")
+                await B.reagir(bot, msg, "👌")
+                return
             fid = msg.photo[-1].file_id if msg.photo else msg.document.file_id
             legenda = msg.caption or ""
             j, r = None, {"med": None, "valor": None, "lidos": [], "iguais": 0, "firme": False}
@@ -590,7 +640,20 @@ async def _foto(bot, msg):
 
                 async def relendo():
                     await B.reagir(bot, msg, "👀")
-                r = await ler_ate_bater(dados, legenda, coerente, no_meio=relendo)
+
+                async def pular(j):
+                    if tela_do_qgbt(j):
+                        if alb:
+                            _ALBUNS[alb] = True
+                        return "tela do QGBT"
+                    if j.get("tipo") == "energia" and await asyncio.to_thread(energia_ja_lida):
+                        return "energia de hoje já registrada"
+                    return ""
+                r = await ler_ate_bater(dados, legenda, coerente, no_meio=relendo, pular=pular)
+                if r.get("pular"):
+                    B.log.info("Consumos: foto ignorada: %s", r["pular"])
+                    await B.reagir(bot, msg, "👌")
+                    return
                 j = r["j"]
                 B.log.info("Consumos: foto lida %s vez(es), %s igual(is)%s", len(r["lidos"]), r["iguais"],
                            ", firme fora da curva" if r["firme"] else "")
