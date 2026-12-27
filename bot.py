@@ -397,6 +397,16 @@ def bate(a, cob) -> bool:
     return (not pal or any(p in txt for p in pal)) and not any(f in txt for f in fora)
 
 
+def do_plano(a, cob) -> bool:
+    """27/12: a cobrança é dona do PLANO, não de qualquer item que cite o assunto. O item "Checklist dos banheiros,
+    realizado" é da Conferência da diretoria, e só o diretor baixa (depois de conferir o resto)."""
+    if CONF_DIR.e_conferencia(a.plano or "") and not cob.get("so_gestor"):
+        return False
+    txt = normalizar(a.plano or "")
+    return (any(normalizar(p) in txt for p in cob.get("palavras", []))
+            and not any(normalizar(f) in txt for f in cob.get("excluir", [])))
+
+
 def prazo_dt(cob, dia: date) -> datetime:
     t = datetime.combine(dia, hora(cob["prazo"]))
     return t + timedelta(days=1) if vira_meia_noite(cob) else t
@@ -3675,12 +3685,14 @@ async def _ag_pendentes(cob=None) -> list:
     if cob:
         dr = data_ref(cob)
         ativs = [a for a in await asyncio.wait_for(asyncio.to_thread(LK.pendentes, dr, dr, CFG.get("unidade")), 180)
-                 if bate(a, cob)]
+                 if do_plano(a, cob)]
     else:
         h = hoje()
         ativs = await asyncio.wait_for(asyncio.to_thread(LK.pendentes, h, h, CFG.get("unidade")), 180)
     planos = {}
     for a in sem_duplicadas(ativs):
+        if CONF_DIR.e_conferencia(a.plano or ""):
+            continue  # 27/12: só o diretor, pelo privado (/conferencia); nem aparece na lista da equipe
         planos.setdefault(a.plano or "-", []).append(a)
     return [{"plano": p, "ids": [a.tarefa_id or a.numero for a in lst], "desc": [legivel(a.descricao) for a in lst],
              "prazo": (min((a.data for a in lst if a.data), default="") or "")[11:16]}

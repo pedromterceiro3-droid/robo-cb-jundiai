@@ -19,6 +19,7 @@ resumo_diario = "07:00"
 # 2º aviso: quantos minutos ANTES do prazo (0 = desligado)
 aviso_antes_prazo_min = 30
 ultimo_aviso_min = 10      # último aviso, com o botão "Eu fiz" nas atividades sem foto (0 = desliga)
+ultimo_aviso_grupo = false  # false = os avisos de 10 e 5 min vão só para o SEU privado, nada no grupo
 baixa_auto_min = 5         # 5 min antes: baixa sozinho o que alguém avisou que fez (sem aviso, não baixa; 0 = desliga)
 
 # Copiar cada cobrança também no privado do gestor
