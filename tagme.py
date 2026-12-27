@@ -158,6 +158,13 @@ def codigo_do_gmail(desde: float, espera: int = 180, remetente: str = "usetagme.
     return ""
 
 
+# Mudou o jeito de entrar? Troque este número: a pausa das falhas antigas é esquecida e o robô tenta na hora.
+VERSAO_LOGIN = "27/12"
+_ACOES = {"UPDATE_PASSWORD": "trocar a senha", "UPDATE_PROFILE": "completar o cadastro", "VERIFY_EMAIL": "confirmar o e-mail",
+          "CONFIGURE_TOTP": "cadastrar o aplicativo autenticador", "TERMS_AND_CONDITIONS": "aceitar os termos de uso",
+          "UPDATE_EMAIL": "atualizar o e-mail"}
+
+
 class Tagme:
     def __init__(self, email: str, senha: str, venue_id: str, arquivo_sessao=None,
                  venue_slug: str = "coco-bambu-jundiai", pedir_codigo=None):
@@ -181,6 +188,8 @@ class Tagme:
                 self.falhas = int(d.get("falhas", 0))
                 self.pausa_ate = float(d.get("pausa_ate", 0))
                 self.ultimo_erro = d.get("ultimo_erro", "")
+                if d.get("versao_login") != VERSAO_LOGIN:
+                    self.falhas, self.pausa_ate, self.ultimo_erro = 0, 0.0, ""
                 for k, v in (d.get("cookies") or {}).items():  # "lembrar este dispositivo" da Tagme
                     self.http.cookies.set(k, v, domain="api.apps.tagme.com.br")
                 self.sso_cookies = dict(d.get("sso_cookies") or {})  # 17/12: sessão do Portal de acesso
@@ -194,7 +203,7 @@ class Tagme:
                 with open(self.arquivo_sessao, "w", encoding="utf-8") as f:
                     json.dump({"email": self.email, "token": self.token, "refresh": self.refresh,
                                "falhas": self.falhas, "pausa_ate": self.pausa_ate,
-                               "ultimo_erro": self.ultimo_erro,
+                               "ultimo_erro": self.ultimo_erro, "versao_login": VERSAO_LOGIN,
                                "cookies": {c.name: c.value for c in self.http.cookies.jar},
                                "sso_cookies": self.sso_cookies}, f)
             except Exception:
@@ -291,6 +300,24 @@ class Tagme:
             except Exception:
                 pass
 
+        acao_pedida = []
+
+        def seguir(r):
+            """27/12: depois da senha ou do código, o Portal às vezes manda para outra página DELE antes de liberar.
+            Segue só dentro do próprio Portal, até a liberação (code=) ou uma tela."""
+            for _ in range(8):
+                loc = r.headers.get("location", "")
+                if r.status_code not in (301, 302, 303, 307, 308) or not loc or "code=" in urlparse(loc).query:
+                    break
+                url = urljoin(str(r.url), loc)
+                if urlparse(url).hostname != "sso.tagme.com.br":
+                    break
+                acao_pedida[:] = parse_qs(urlparse(url).query).get("execution", [])
+                log.info("Tagme: o Portal mandou para %s %s", urlparse(url).path[-60:],
+                         " ".join(a for a in acao_pedida if a in _ACOES))
+                r = sso.get(url)
+            return r
+
         state = secrets.token_hex(16)
         r = sso.get(SSO_AUTH, params={"client_id": "tagme-reservation", "redirect_uri": REDIRECT,
                                       "response_type": "code", "scope": "openid profile email",
@@ -307,7 +334,7 @@ class Tagme:
         campos = dict(re.findall(r'<input[^>]*type="hidden"[^>]*name="([^"]+)"[^>]*value="([^"]*)"', r.text))
         campos.update({"username": self.email, "password": self.senha, "credentialId": ""})
         inicio_login = time.time()
-        r = sso.post(acao, data=campos)
+        r = seguir(sso.post(acao, data=campos))
         log.info("Tagme: envio do login -> %s", r.status_code)
         if r.status_code == 200 and re.search(r'name="(otp|totp)"', r.text):
             if not self.pedir_codigo:
@@ -321,7 +348,7 @@ class Tagme:
                 print("\nA Tagme pediu para CADASTRAR o autenticador. No aplicativo (Google/Microsoft Authenticator),"
                       " adicione uma conta por CHAVE e digite:\n   " + re.sub(r"(.{4})", r"\1 ", chave).strip() + "\n")
             ocultos[campo] = self.pedir_codigo("Digite o código de 6 dígitos do autenticador: ").strip()
-            r = sso.post(urljoin(str(r.url), _html.unescape(m2.group(1))), data=ocultos)
+            r = seguir(sso.post(urljoin(str(r.url), _html.unescape(m2.group(1))), data=ocultos))
             log.info("Tagme: código do autenticador -> %s", r.status_code)
         if r.status_code == 200 and 'name="emailCode"' in r.text:  # 17/12: código de uso único por e-mail
             pedir = self.pedir_codigo
@@ -340,7 +367,7 @@ class Tagme:
                 cod = pedir("Digite o código de 6 dígitos que chegou no E-MAIL da Tagme: ").strip()
                 if not cod:
                     raise TagmeCodigoEmail("a Tagme não aceitou o código lido do e-mail; rode o LOGIN_TAGME no notebook")
-                r2 = sso.post(urljoin(str(r.url), _html.unescape(m2.group(1))), data={"emailCode": cod, "login": ""})
+                r2 = seguir(sso.post(urljoin(str(r.url), _html.unescape(m2.group(1))), data={"emailCode": cod, "login": ""}))
                 log.info("Tagme: código do e-mail -> %s", r2.status_code)
                 if r2.status_code == 200 and 'name="emailCode"' in r2.text and tent < 2:
                     print("A Tagme não aceitou esse código. Confira o último e-mail e tente de novo.")
@@ -363,10 +390,17 @@ class Tagme:
                         f"<!-- HTTP {r.status_code} location={destino[:200]} -->\n" + r.text, encoding="utf-8")
             except Exception:
                 pass
+            self.sso_cookies = {}  # sessão velha pela metade atrapalha a próxima tentativa
+            pede = next((_ACOES[a] for a in acao_pedida if a in _ACOES), "")
+            if pede:
+                raise RuntimeError(f"a Tagme está pedindo para {pede} antes de liberar o acesso. Entre uma vez no site da "
+                                   "Tagme com a conta do robô e conclua esse passo; depois o robô volta a entrar sozinho")
+            para = urlparse(destino)
+            onde = f", foi para {para.hostname or ''}{para.path[-50:]}" if destino else ""
             titulo = re.search(r"<title>([^<]{1,80})", r.text or "")
             erro = re.search(r'(?:kc-feedback-text|alert-error|input-error)[^>]*>\s*([^<]{3,120})', r.text)
             raise RuntimeError("o Portal de acesso não aceitou o login"
-                               + (f" [HTTP {r.status_code}, tela: {titulo.group(1).strip() if titulo else '?'}]")
+                               + (f" [HTTP {r.status_code}, tela: {titulo.group(1).strip() if titulo else '?'}{onde}]")
                                + (f": {erro.group(1).strip()}" if erro else
                                   " (confira e-mail e senha no .env; se a conta usa código no celular, "
                                   "o robô não consegue entrar)."))
