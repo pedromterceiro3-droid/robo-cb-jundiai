@@ -159,10 +159,18 @@ def codigo_do_gmail(desde: float, espera: int = 180, remetente: str = "usetagme.
 
 
 # Mudou o jeito de entrar? Troque este número: a pausa das falhas antigas é esquecida e o robô tenta na hora.
-VERSAO_LOGIN = "27/12"
+VERSAO_LOGIN = "27/12-c"
 _ACOES = {"UPDATE_PASSWORD": "trocar a senha", "UPDATE_PROFILE": "completar o cadastro", "VERIFY_EMAIL": "confirmar o e-mail",
           "CONFIGURE_TOTP": "cadastrar o aplicativo autenticador", "TERMS_AND_CONDITIONS": "aceitar os termos de uso",
           "UPDATE_EMAIL": "atualizar o e-mail"}
+
+
+def _cookie_util(nome: str) -> bool:
+    return not nome.upper().startswith(("AUTH_SESSION_ID", "KC_RESTART", "KC_AUTH_SESSION_HASH", "KC_STATE_CHECKER"))
+
+
+class TagmeCirculo(RuntimeError):
+    """O Portal ficou redirecionando para ele mesmo (sessão velha)."""
 
 
 class Tagme:
@@ -192,7 +200,11 @@ class Tagme:
                     self.falhas, self.pausa_ate, self.ultimo_erro = 0, 0.0, ""
                 for k, v in (d.get("cookies") or {}).items():  # "lembrar este dispositivo" da Tagme
                     self.http.cookies.set(k, v, domain="api.apps.tagme.com.br")
-                self.sso_cookies = dict(d.get("sso_cookies") or {})  # 17/12: sessão do Portal de acesso
+                # 17/12: sessão do Portal de acesso. 27/12: só o que identifica a pessoa; os cookies de um login pela
+                # metade (AUTH_SESSION_ID, KC_RESTART...) faziam o Portal mandar o robô em círculos
+                self.sso_cookies = {k: v for k, v in (d.get("sso_cookies") or {}).items() if _cookie_util(k)}
+                if d.get("versao_login") != VERSAO_LOGIN:
+                    self.sso_cookies = {}
         except Exception:
             pass
 
@@ -285,6 +297,18 @@ class Tagme:
         log.info("Tagme: login OK")
 
     def _login_sso(self):
+        try:
+            self._login_portal()
+        except TagmeCirculo as e:
+            log.info("Tagme: %s; tentando de novo com a sessão limpa", e)
+            self.sso_cookies = {}
+            time.sleep(3)
+            try:
+                self._login_portal()
+            except TagmeCirculo:
+                raise RuntimeError("o Portal da Tagme fica voltando para a mesma página, mesmo com a sessão limpa") from None
+
+    def _login_portal(self):
         """Mesmo caminho do navegador: tela do Portal de acesso -> código -> troca pelo acesso."""
         sso = _cliente(NAVEGADOR, seguir=False)
         for k, v in (self.sso_cookies or {}).items():  # sessão já aberta no Portal: entra sem senha/código
@@ -295,7 +319,7 @@ class Tagme:
 
         def guardar_sso():
             try:
-                self.sso_cookies = {c.name: c.value for c in sso.cookies.jar}
+                self.sso_cookies = {c.name: c.value for c in sso.cookies.jar if _cookie_util(c.name)}
                 self._salvar()
             except Exception:
                 pass
@@ -316,6 +340,8 @@ class Tagme:
                 log.info("Tagme: o Portal mandou para %s %s", urlparse(url).path[-60:],
                          " ".join(a for a in acao_pedida if a in _ACOES))
                 r = sso.get(url)
+            else:
+                raise TagmeCirculo("o Portal ficou em círculos")
             return r
 
         state = secrets.token_hex(16)
@@ -333,6 +359,8 @@ class Tagme:
         acao = urljoin(str(r.url), _html.unescape(m.group(1)))
         campos = dict(re.findall(r'<input[^>]*type="hidden"[^>]*name="([^"]+)"[^>]*value="([^"]*)"', r.text))
         campos.update({"username": self.email, "password": self.senha, "credentialId": ""})
+        if re.search(r'name="rememberMe"', r.text):  # 27/12: "Lembrar-me", para o acesso durar mais e pedir menos código
+            campos["rememberMe"] = "on"
         inicio_login = time.time()
         r = seguir(sso.post(acao, data=campos))
         log.info("Tagme: envio do login -> %s", r.status_code)
