@@ -149,21 +149,26 @@ async def ler_print(bot, msg, foto: bytes) -> bool:
     C._gravar(d)
     B.log.info("Consumos: print da GIA lido: %s dia(s), %s número(s) em dúvida", len(ok), len(duvida))
     await B.reagir(bot, msg, "👍")
-    reg, dif = d.get("reg") or {}, []
+    reg, dif, difs = d.get("reg") or {}, [], []
     for dia in sorted(ok)[-7:]:
         for med, v in ok[dia].items():
             r = (reg.get(dia) or {}).get(med)
             if r and abs(r["valor"] - v) > TOL:
+                difs.append({"dia": dia, "med": med, "gia": v, "robo": r["valor"]})
                 dif.append(f"• {date.fromisoformat(dia):%d/%m} {_nome(med)}: GIA {B._fmt_br(v)}, robô {B._fmt_br(r['valor'])}")
     L = []
     if dif:
-        L += ["⚠️ <b>GIA diferente do que foi registrado pelo robô</b>"] + dif + ["Confiram na foto do medidor qual é o certo."]
+        L += ["⚠️ <b>GIA diferente do que foi registrado pelo robô</b>"] + dif + [
+            "Confiram na foto do medidor qual é o certo.", "", "<b>Deseja fazer alguma correção?</b>"]
     if duvida:
         L += ["<i>Não consegui ler com certeza na GIA: " + ", ".join(
             f"{_nome(m)} de {date.fromisoformat(x):%d/%m}" for x, m in duvida[:6]) + ".</i>"]
     if L:
-        await B.enviar(bot, msg.chat.id, "\n".join(L), reply_to_message_id=msg.message_id,
-                       message_thread_id=msg.message_thread_id if msg.is_topic_message else None)
+        m = await B.enviar(bot, msg.chat.id, "\n".join(L), reply_to_message_id=msg.message_id,
+                           message_thread_id=msg.message_thread_id if msg.is_topic_message else None,
+                           reply_markup=B.CONS_CORR.botoes_dif(difs) if difs else None)
+        if m is not None and difs:  # também entende quem responde "O correto é 223.538,94"
+            B.CONS_CORR.guardar_dif(m.message_id, difs)
     return True
 
 

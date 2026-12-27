@@ -468,10 +468,10 @@ async def _redesenhar(bot, d, mid):
 async def on_mensagem(update: Update, context) -> bool:
     msg = update.effective_message
     # 24/12: comando COPIADO com letra de código chega como texto comum e o Telegram não o trata como comando
-    cmd = re.match(r"/(configurar_consumos|consumos_semana|consumos)(?:@\w+)?\b\s*(.*)", (msg.text or "").strip(), re.S) if msg else None
+    cmd = re.match(r"/(configurar_consumos|consumos_semana|consumos|corrigir)(?:@\w+)?\b\s*(.*)", (msg.text or "").strip(), re.S) if msg else None
     if cmd:
         context.args = cmd.group(2).split()
-        await {"configurar_consumos": cmd_configurar, "consumos_semana": B.CONS_GIA.cmd_semana}.get(
+        await {"configurar_consumos": cmd_configurar, "consumos_semana": B.CONS_GIA.cmd_semana, "corrigir": B.CONS_CORR.cmd}.get(
             cmd.group(1), cmd_consumos)(update, context)
         return True
     if not msg or not no_topico(msg):
@@ -485,7 +485,7 @@ async def on_mensagem(update: Update, context) -> bool:
         asyncio.create_task(_foto(context.bot, msg))
         return True
     if msg.text and alvo:
-        return await _numero(context.bot, msg, alvo)
+        return await B.CONS_CORR.on_texto(context.bot, msg, alvo) or await _numero(context.bot, msg, alvo)
     return False
 
 
@@ -862,13 +862,16 @@ async def _registrar(q, context, mid):
             B.gravar(B.ARQ_AG, a)
         _gravar(d)
         try:
-            await q.edit_message_text(B.limpar_texto(linha + "\n" + fim), parse_mode=ParseMode.HTML)
+            await q.edit_message_text(B.limpar_texto(linha + "\n" + fim), parse_mode=ParseMode.HTML,
+                                      reply_markup=B.CONS_CORR.botao_um(agora.date().isoformat(), med)
+                                      if situ in ("ok", "sem_foto") else None)
         except Exception:
             pass
         if med == AGUA and not teste:
             await alertar_noite(context.bot, _quando(c).date())
         if completo:
-            await B.enviar(context.bot, c["chat"], resumo(d),
+            await B.enviar(context.bot, c["chat"], resumo(d) + "\n\n<b>Deseja fazer alguma correção?</b>",
+                           reply_markup=B.CONS_CORR.botao_dia(agora.date().isoformat()),
                            message_thread_id=q.message.message_thread_id if q.message.is_topic_message else None)
 
 

@@ -42,6 +42,7 @@ import acsmart as ACS
 import visao as VISAO
 import consumos as CONSUMOS
 import consumos_gia as CONS_GIA
+import consumos_corr as CONS_CORR
 import conf_diretoria as CONF_DIR
 import ultimo_aviso as ULTIMO
 from tagme import Tagme
@@ -7322,6 +7323,8 @@ def montar_app(token: str) -> Application:
     CONSUMOS.registrar_handlers(app)
     CONS_GIA.setup(_sys.modules[__name__])
     CONS_GIA.registrar_handlers(app)
+    CONS_CORR.setup(_sys.modules[__name__])
+    CONS_CORR.registrar_handlers(app)
     CONF_DIR.setup(_sys.modules[__name__])
     ULTIMO.setup(_sys.modules[__name__])
     CONF_DIR.registrar_handlers(app)
