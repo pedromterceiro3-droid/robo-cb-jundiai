@@ -151,22 +151,39 @@ def codigo_do_gmail(desde: float, espera: int = 180, remetente: str = "usetagme.
                 except Exception:
                     pass
         except imaplib.IMAP4.error as e:
-            raise TagmeCodigoEmail(f"o Gmail do robô recusou a senha de app ({str(e)[:80]}): confira os segredos "
-                                   "ROBO_GMAIL e ROBO_GMAIL_SENHA_APP") from None
+            normal = "application-specific password" in str(e).lower()
+            raise TagmeCodigoEmail("o Gmail do robô recusou a senha: " + (
+                "no segredo ROBO_GMAIL_SENHA_APP está a senha normal, e o Google exige a SENHA DE APP (16 letras)" if normal else
+                f"confira os segredos ROBO_GMAIL e ROBO_GMAIL_SENHA_APP ({str(e)[:80]})")) from None
         except Exception as e:
             log.info("Tagme: Gmail do robô indisponível agora (%s)", str(e)[:100])
     return ""
 
 
 # Mudou o jeito de entrar? Troque este número: a pausa das falhas antigas é esquecida e o robô tenta na hora.
-VERSAO_LOGIN = "27/12-c"
+VERSAO_LOGIN = "27/12-d"
 _ACOES = {"UPDATE_PASSWORD": "trocar a senha", "UPDATE_PROFILE": "completar o cadastro", "VERIFY_EMAIL": "confirmar o e-mail",
           "CONFIGURE_TOTP": "cadastrar o aplicativo autenticador", "TERMS_AND_CONDITIONS": "aceitar os termos de uso",
           "UPDATE_EMAIL": "atualizar o e-mail"}
 
 
+def _versao() -> str:
+    """Trocou a senha da Tagme ou a senha de app do Gmail nos segredos? Também esquece a pausa e tenta na hora.
+    Só um resumo curto e irreversível fica no arquivo, nunca a senha."""
+    import hashlib
+    import os
+    base = "|".join((os.getenv(k) or "").replace(" ", "") for k in ("TAGME_SENHA", "ROBO_GMAIL", "ROBO_GMAIL_SENHA_APP"))
+    return VERSAO_LOGIN + ":" + hashlib.sha256(("robo-tagme|" + base).encode()).hexdigest()[:6]
+
+
 def _cookie_util(nome: str) -> bool:
     return not nome.upper().startswith(("AUTH_SESSION_ID", "KC_RESTART", "KC_AUTH_SESSION_HASH", "KC_STATE_CHECKER"))
+
+
+def _sem_internet(e) -> bool:
+    t = f"{type(e).__name__} {e}".lower()
+    return any(x in t for x in ("could not resolve host", "could not contact dns", "getaddrinfo", "connecterror", "connection was reset",
+                                "failed to connect", "connection timed out", "connecttimeout", "network is unreachable"))
 
 
 class TagmeCirculo(RuntimeError):
@@ -196,14 +213,14 @@ class Tagme:
                 self.falhas = int(d.get("falhas", 0))
                 self.pausa_ate = float(d.get("pausa_ate", 0))
                 self.ultimo_erro = d.get("ultimo_erro", "")
-                if d.get("versao_login") != VERSAO_LOGIN:
+                if d.get("versao_login") != _versao():
                     self.falhas, self.pausa_ate, self.ultimo_erro = 0, 0.0, ""
                 for k, v in (d.get("cookies") or {}).items():  # "lembrar este dispositivo" da Tagme
                     self.http.cookies.set(k, v, domain="api.apps.tagme.com.br")
                 # 17/12: sessão do Portal de acesso. 27/12: só o que identifica a pessoa; os cookies de um login pela
                 # metade (AUTH_SESSION_ID, KC_RESTART...) faziam o Portal mandar o robô em círculos
                 self.sso_cookies = {k: v for k, v in (d.get("sso_cookies") or {}).items() if _cookie_util(k)}
-                if d.get("versao_login") != VERSAO_LOGIN:
+                if d.get("versao_login") != _versao():
                     self.sso_cookies = {}
         except Exception:
             pass
@@ -215,7 +232,7 @@ class Tagme:
                 with open(self.arquivo_sessao, "w", encoding="utf-8") as f:
                     json.dump({"email": self.email, "token": self.token, "refresh": self.refresh,
                                "falhas": self.falhas, "pausa_ate": self.pausa_ate,
-                               "ultimo_erro": self.ultimo_erro, "versao_login": VERSAO_LOGIN,
+                               "ultimo_erro": self.ultimo_erro, "versao_login": _versao(),
                                "cookies": {c.name: c.value for c in self.http.cookies.jar},
                                "sso_cookies": self.sso_cookies}, f)
             except Exception:
@@ -243,6 +260,10 @@ class Tagme:
         except Exception as e:
             # Recusou: espera 30 min, depois 1 h, 2 h, até 4 h antes de tentar de novo.
             # Insistir a cada rodada (5 em 5 min) faz o firewall da Tagme bloquear o robô ainda mais.
+            if _sem_internet(e):  # 27/12: o site nem respondeu: não é recusa, tenta de novo em 2 min sem contar falha
+                self.pausa_ate, self.ultimo_erro = agora + 120, "sem internet no notebook: " + str(e)[:120]
+                self._salvar()
+                raise RuntimeError(self.ultimo_erro) from None
             self.falhas += 1
             self.pausa_ate = agora + 60 * min(30 * 2 ** (self.falhas - 1), 240)
             if isinstance(e, TagmeCodigoEmail):  # cada tentativa manda um e-mail novo: espera alguém rodar o LOGIN_TAGME
