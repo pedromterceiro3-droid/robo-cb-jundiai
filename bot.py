@@ -44,6 +44,7 @@ import consumos as CONSUMOS
 import consumos_gia as CONS_GIA
 import consumos_corr as CONS_CORR
 import conf_diretoria as CONF_DIR
+import painel_gas as PAINEL_GAS
 import ultimo_aviso as ULTIMO
 from tagme import Tagme
 
@@ -5091,6 +5092,12 @@ def _fech_painel(pn: dict) -> tuple[list[str], list[str], list[str]]:
     return ok, avisos, criticos
 
 
+def fech_gas_modo() -> str:
+    """28/12 (Pedro): a conferência das manoplas deu alarme falso duas vezes e foi tirada. "nao" = não confere nem comenta;
+    "teste" = mede pela cor e conta só ao gestor, sem usar o Gemini; "sim" = confere e alerta no grupo."""
+    return str(rel_cfg().get("conferir_gas", "nao")).lower()
+
+
 def _fech_problema(pn: dict, n_gas: int) -> set:
     """O que está fora do padrão nesta leitura (vazio = tudo certo)."""
     if pn.get("gas"):
@@ -5106,6 +5113,26 @@ async def _fech_reconferir(foto: bytes, r: dict) -> tuple[dict, bool]:
     """25/12: achou algo fora do padrão? Lê de novo com outro modelo e, se não baterem, uma terceira vez. Vale a maioria.
     Devolve (painel, confirmado). Sem maioria (faltou leitura) = não confirmado: pede conferência, sem sirene."""
     n = int(rel_cfg().get("fech_gas_registros", 3))
+    med = None
+    if r["painel"].get("gas"):  # 27/12: mede as manoplas pela cor; o Gemini errou duas vezes na mesma foto
+        try:
+            med = await asyncio.to_thread(PAINEL_GAS.medir, foto)
+            log.info("Fechamento: gás medido pela cor: %s fechada(s), %s aberta(s), %s torta(s)",
+                     med["fechadas"], med["abertas"], med["tortas"])
+        except Exception as e:
+            log.warning("Fechamento: medição do gás falhou: %s", str(e)[:120])
+        if med and med["fechadas"] >= n and not med["abertas"] and not med["tortas"]:
+            return {"gas": True, "registros_fechados": n, "registros_abertos": 0}, True
+        if med and med["abertas"]:  # a cor viu manopla deitada: sirene se o Gemini também viu; senão, pede para conferir
+            pn = {"gas": True, "registros_fechados": med["fechadas"], "registros_abertos": med["abertas"]}
+            return pn, bool(r["painel"].get("registros_abertos"))
+    p, certo = await _fech_votar(foto, r, n)
+    if med and med["fechadas"] and p.get("registros_abertos"):
+        return p, False  # o Gemini diz aberta, mas a cor só achou manopla em pé: não toca a sirene
+    return p, certo
+
+
+async def _fech_votar(foto: bytes, r: dict, n: int) -> tuple[dict, bool]:
     visto = _fech_problema(r["painel"], n)
     if not visto:
         return r["painel"], True
@@ -5131,6 +5158,18 @@ async def _fech_reconferir(foto: bytes, r: dict) -> tuple[dict, bool]:
     return r["painel"], False
 
 
+async def _fech_gas_teste(bot, foto: bytes, quem: str):
+    """Modo teste: o resultado da medição vai só para o gestor, para ele comparar com a foto antes de confiar."""
+    try:
+        m = await asyncio.to_thread(PAINEL_GAS.medir, foto)
+        if CFG.get("gestor_chat_id"):
+            await enviar(bot, CFG["gestor_chat_id"], f"🧪 <b>Teste do gás</b> (foto de {esc(quem)}, só você recebe)\n"
+                         f"Medi {m['fechadas']} manopla(s) em pé (fechadas) e {m['abertas']} deitada(s) (abertas)"
+                         + (f"; {m['tortas']} em dúvida" if m["tortas"] else "") + ". Bate com a foto?")
+    except Exception as e:
+        log.warning("Teste do gás falhou: %s", str(e)[:120])
+
+
 async def _fech_visao(context, msgs: list):
     """Confere as fotos do fechamento (Gemini): painel da exaustão e manoplas do gás, e a DATA do relógio.
     25/12: a hora não é mais conferida, e cada resposta vai NA FOTO certa (antes ia na 1ª do álbum)."""
@@ -5144,7 +5183,11 @@ async def _fech_visao(context, msgs: list):
                 f = await context.bot.get_file(m.photo[-1].file_id)
                 dados = bytes(await f.download_as_bytearray())
                 r = await VISAO.ler_relogio(dados)
-                if r and r.get("painel"):
+                if r and r.get("tipo") == "gas" and fech_gas_modo() != "sim":
+                    r["so_data"] = True
+                    if fech_gas_modo() == "teste":
+                        await _fech_gas_teste(context.bot, dados, quem)
+                elif r and r.get("painel"):
                     r["painel"], r["certo"] = await _fech_reconferir(dados, r)
             except Exception:
                 r = None
@@ -5168,14 +5211,14 @@ async def _fech_visao(context, msgs: list):
             pergs[pid] = {"uid": m.from_user.id if m.from_user else None, "foto": m.message_id,
                           "nome": quem, "em": datetime.now(FUSO).isoformat(), "lido": True}
             gravar(ARQ_FECH_PERG, dict(list(pergs.items())[-60:]))
-            ok, avisos, criticos = _fech_painel(r["painel"])
+            ok, avisos, criticos = ([], [], []) if r.get("so_data") else _fech_painel(r["painel"])
             if not r.get("certo", True):  # só uma leitura viu problema: sem sirene, mas alguém tem que olhar
                 ok, criticos = [], []
                 avisos = ["🔎 <b>Fiquei em dúvida nesta foto.</b> Confiram ali no local: " + (
                     "as 3 manoplas azuis viradas para baixo?" if r["tipo"] == "gas" else
                     "as luzes vermelhas do painel estão todas apagadas?")
                     + " Se puder, mandem outra foto mais de perto."]
-            L = ["<b>Registro de gás</b>" if r["tipo"] == "gas" else "<b>Exaustão e insuflamento</b>"] + ok + avisos
+            L = ["<b>Foto do gás recebida</b>" if r.get("so_data") else "<b>Registro de gás</b>" if r["tipo"] == "gas" else "<b>Exaustão e insuflamento</b>"] + ok + avisos
             dia = None
             if r.get("dia"):
                 try:
@@ -5186,6 +5229,8 @@ async def _fech_visao(context, msgs: list):
                 async def guardar(t, L=L):
                     L.append(t)
                 await _fech_avaliar(dia, quem, guardar, context)
+            if r.get("so_data"):  # não pode parecer que o gás foi conferido
+                L.append("<i>A posição das manoplas não é conferida por mim: confiram no local.</i>")
             errado = bool(avisos) or any("data errada" in x for x in L)
             L[0] = ("⚠️ " if errado else "✅ ") + L[0]
             await m.reply_text(limpar_texto("\n".join(L)), parse_mode=ParseMode.HTML,
@@ -5195,7 +5240,7 @@ async def _fech_visao(context, msgs: list):
                 alerta = ("🚨🚨🚨 <b>ATENÇÃO!!! FECHAMENTO FORA DO PADRÃO!!!</b> 🚨🚨🚨\n\n"
                           + "\n".join(f"• <b>{esc(c)}</b> 🚨" for c in criticos)
                           + "\n\n<b>CORRIJAM AGORA</b> e mandem uma NOVA FOTO aqui ‼️‼️\n"
-                          + "Padrão: manoplas azuis do gás viradas para baixo · luzes vermelhas apagadas · "
+                          + ("Padrão: " + ("manoplas azuis do gás viradas para baixo · " if fech_gas_modo() == "sim" else "")) + "luzes vermelhas apagadas · "
                             "chaves pretas para a esquerda.")
                 try:
                     await m.reply_text(limpar_texto(alerta), parse_mode=ParseMode.HTML)

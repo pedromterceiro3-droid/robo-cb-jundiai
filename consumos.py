@@ -288,7 +288,7 @@ def avaliar(d, med, valor) -> dict:
     if normal and dias and r["por_dia"] < 0.5 * min(hist):
         return dict(r, nivel="grave", txt=f"daria só {B._fmt_br(r['por_dia'])} {un} por dia, e o menor dos últimos 14 dias foi "
                                           f"{B._fmt_br(min(hist))}")
-    if gv is not None and gd == hoje.isoformat() and dias and abs(valor - gv) > 0.05:
+    if gv is not None and gd == hoje.isoformat() and dias and med == AGUA and abs(valor - gv) > 0.05:
         return dict(r, nivel="atencao", txt=f"diferente do lançado hoje na GIA ({B._fmt_br(gv)})")
     if normal and dias and (r["por_dia"] > 1.25 * max(hist) or r["por_dia"] < 0.75 * min(hist)):
         return dict(r, nivel="atencao", txt=("acima" if r["por_dia"] > normal else "abaixo") + " dos últimos 14 dias")

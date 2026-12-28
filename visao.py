@@ -200,8 +200,8 @@ Depois, leia sem adivinhar:
    4), veja para onde vai o RISCO BRANCO: ESQUERDA = a ponta de cima do risco fica à esquerda do centro da chave, como "\\"
    (10 a 11 horas de um relógio); DIREITA = a ponta de cima fica à direita, como "/" (1 a 2 horas). A sombra da chave na
    caixa e a etiqueta "LIGA" embaixo dela não dizem a posição. Ignore a fechadura pequena da lateral.
-3) Só em "gas": das 3 manoplas azuis grandes, quantas estão FECHADAS (para baixo, atravessadas em relação ao cano) e
-   quantas ABERTAS (alinhadas ao cano). Ignore a alavanca pequena perto do manômetro.
+3) Só em "gas": das 3 manoplas azuis grandes, quantas estão FECHADAS (a ponta azul PENDURADA PARA BAIXO, formando um T
+   com o cano amarelo deitado) e quantas ABERTAS (a ponta azul DEITADA, paralela ao cano). Ignore a alavanca pequena perto do manômetro.
 JSON: {"tipo": "exaustao"|"gas"|"outro", "tem_relogio": true/false, "legivel": true/false, "dia": int|null,
 "mes": int|null, "ano": int|null (4 dígitos), "certeza": "alta"|"media"|"baixa", "luzes_acesas": int|null,
 "luzes_apagadas": int|null, "chaves_esquerda": int|null, "chaves_direita": int|null,
@@ -249,10 +249,11 @@ Depois, para CADA chave, compare a ponta de CIMA do risco branco com o centro da
 JSON: {"chave_1": "...", "chave_2": "...", "chave_3": "...", "chave_4": "...", "luzes_acesas": int|null,
 "luzes_apagadas": int|null}."""
 
-P_CONF_GAS = """Nesta foto há um cano AMARELO de gás com MANOPLAS AZUIS compridas (normalmente 3; uma pode estar perto da borda
-da foto ou meio escondida). Para cada manopla azul grande, da esquerda para a direita, diga a posição: "fechada" =
-atravessada em relação ao cano (para baixo, se o cano é horizontal); "aberta" = no mesmo sentido do cano; "nao_vi".
-Ignore a alavanca pequena perto do manômetro. JSON: {"manoplas": ["...", "..."]}."""
+P_CONF_GAS = """Nesta foto há canos AMARELOS de gás com MANOPLAS (alavancas) AZUIS compridas, normalmente 3: duas no cano de cima e
+uma no de baixo. Para cada manopla azul comprida, da esquerda para a direita, diga só PARA ONDE A PONTA AZUL APONTA na foto:
+"baixo" (pendurada, em pé, formando um T com o cano deitado), "cima" ou "lado" (deitada, junto e paralela ao cano).
+Não julgue se está aberta ou fechada. Ignore a alavanquinha perto do manômetro redondo. Se não der para ver: "nao_vi".
+JSON: {"manoplas": ["...", "..."]}."""
 
 
 async def conferir_painel(foto: bytes, tipo: str, evitar: str = "", tag: str = "relogio2") -> dict | None:
@@ -262,7 +263,7 @@ async def conferir_painel(foto: bytes, tipo: str, evitar: str = "", tag: str = "
         return None
     if tipo == "gas":
         v = [str(x).lower() for x in (j.get("manoplas") or [])]
-        fe, ab = v.count("fechada"), v.count("aberta")
+        fe, ab = v.count("baixo") + v.count("cima"), v.count("lado")
         return {"gas": True, "registros_fechados": fe, "registros_abertos": ab} if fe or ab else None
     v = [str(j.get(f"chave_{i}") or "").lower() for i in range(1, 5)]
     ac, ap = j.get("luzes_acesas"), j.get("luzes_apagadas")

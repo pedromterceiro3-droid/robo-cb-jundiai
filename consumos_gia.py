@@ -21,6 +21,43 @@ B = None
 C = None  # consumos.py
 CAMPOS = {"energia": "Energia (kWh)", "gas_cozinha": "Gás cozinha (m³)", "gas_ar": "Gás ar cond. (m³)", "agua": "Água (m³)"}
 TOL = 0.02  # diferença de arredondamento
+
+
+def fora_da_curva(gia: dict, dias: list) -> list:
+    """28/12 (Pedro): o número da GIA é comparado com os DIAS ANTERIORES. Devolve [(dia, medidor, valor, motivo)].
+    Mesmos limites da foto do medidor: menor que a leitura anterior, mais de 1,6x o maior ou menos da metade do menor
+    consumo diário dos últimos 14 dias. Dia errado não serve de base para o dia seguinte."""
+    out = []
+    for med in CAMPOS.values():
+        serie = [(x, gia[x][med]) for x in sorted(gia) if gia[x].get(med) is not None]
+        base, hist = None, []
+        for i, (x, v) in enumerate(serie):
+            if base is None:
+                base = (x, v)
+                continue
+            n = max((date.fromisoformat(x) - date.fromisoformat(base[0])).days, 1)
+            cons = round(v - base[1], 2)
+            pd, h, motivo = cons / n, hist[-14:], ""
+            if len(h) >= 5:
+                un = C.INFO[med][3]
+                if cons < 0:
+                    motivo = f"é MENOR que a leitura de {date.fromisoformat(base[0]):%d/%m} ({B._fmt_br(base[1])})"
+                elif pd > 1.6 * max(h):
+                    motivo = f"daria {B._fmt_br(round(pd, 2))} {un} no dia, e o maior dos dias anteriores foi {B._fmt_br(max(h))}"
+                elif pd < 0.5 * min(h):
+                    motivo = f"daria só {B._fmt_br(round(pd, 2))} {un} no dia, e o menor dos dias anteriores foi {B._fmt_br(min(h))}"
+            if motivo:
+                # o dia seguinte também "voltou" para perto deste e continua daí? então o errado era a base, não este
+                prox = serie[i + 1][1] if i + 1 < len(serie) else None
+                if cons < 0 and prox is not None and 0 <= prox - v <= 1.6 * max(h):
+                    base = (x, v)
+                if x in dias:
+                    out.append((x, med, v, motivo))
+                continue
+            if cons >= 0:
+                hist.append(round(pd, 2))
+            base = (x, v)
+    return sorted(out)
 # lançamentos da GIA de 1 a 25/12 (tela do Diário vista em 25/12; a conta de cada linha foi conferida)
 SEMENTE = {
     "2026-12-01": (1774298.62, 220856.07, 79108.68, 28213.20),
@@ -150,15 +187,32 @@ async def ler_print(bot, msg, foto: bytes) -> bool:
     B.log.info("Consumos: print da GIA lido: %s dia(s), %s número(s) em dúvida", len(ok), len(duvida))
     await B.reagir(bot, msg, "👍")
     reg, dif, difs = d.get("reg") or {}, [], []
+    ja = d.get("gia_avisado") or []  # o print traz vários dias: a mesma diferença só é avisada uma vez
     for dia in sorted(ok)[-7:]:
         for med, v in ok[dia].items():
             r = (reg.get(dia) or {}).get(med)
-            if r and abs(r["valor"] - v) > TOL:
+            chave = f"{dia}|{med}|{v}|{r['valor'] if r else ''}"
+            if med == C.AGUA and r and abs(r["valor"] - v) > TOL and chave not in ja:  # gás e energia: só a curva
+                ja.append(chave)
                 difs.append({"dia": dia, "med": med, "gia": v, "robo": r["valor"]})
                 dif.append(f"• {date.fromisoformat(dia):%d/%m} {_nome(med)}: GIA {B._fmt_br(v)}, robô {B._fmt_br(r['valor'])}")
+    fora = []
+    for dia, med, v, motivo in fora_da_curva(dados_gia(d), sorted(ok)[-7:]):
+        r, chave = (reg.get(dia) or {}).get(med), f"curva|{dia}|{med}|{v}"
+        if chave in ja or v != ok[dia].get(med) or (r and abs(r["valor"] - v) <= TOL):
+            continue  # já avisado, ou igual à foto do medidor (que passou pela mesma conferência)
+        ja.append(chave)
+        fora.append(f"• {date.fromisoformat(dia):%d/%m} {_nome(med)}: <b>{B._fmt_br(v)}</b> {motivo}."
+                    + (f" Na foto do medidor o robô registrou {B._fmt_br(r['valor'])}." if r else ""))
+    if dif or fora:
+        d["gia_avisado"] = ja[-60:]
+        C._gravar(d)
     L = []
+    if fora:
+        L += ["🚨 <b>GIA: número fora da curva</b>"] + fora + ["Pode ser erro de digitação. Confiram na foto do medidor e "
+                                                             "corrijam na GIA."] + ([""] if dif else [])
     if dif:
-        L += ["⚠️ <b>GIA diferente do que foi registrado pelo robô</b>"] + dif + [
+        L += ["⚠️ <b>A mesma leitura está diferente na GIA e no robô</b>"] + dif + [
             "Confiram na foto do medidor qual é o certo.", "", "<b>Deseja fazer alguma correção?</b>"]
     if duvida:
         L += ["<i>Não consegui ler com certeza na GIA: " + ", ".join(

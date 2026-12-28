@@ -238,6 +238,7 @@ horas = 3
 #   Configure enviando /configurar_fechamento DENTRO do grupo de fechamento.
 # ------------------------------------------------------------
 [lembrete_relogio]
+conferir_gas = "nao"       # manoplas do gás: "nao" = não confere | "teste" = mede e conta só para você | "sim" = alerta no grupo
 ativo = true
 horario = "23:00"
 
