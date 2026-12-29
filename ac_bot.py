@@ -201,7 +201,107 @@ def kb_menu():
                [Bt(_rotulo_pre(), callback_data="ac|pr|v")],
                [Bt(_rotulo_part(), callback_data="ac|pt|v")],
                [_botao_livre()],
+               [Bt("📌 Fixar este menu aqui", callback_data="ac|fx|1")],
                [Bt("🔄 Atualizar", callback_data="ac|mr"), Bt("Fechar", callback_data="ac|x")]])
+
+
+def kb_apos():
+    """29/12: vai junto de todo pedido enviado, para não precisar procurar o menu no histórico."""
+    return Kb([[Bt("☰ Menu do ar", callback_data="ac|menu")],
+               [Bt("🔌 Ligar / desligar outro", callback_data="ac|m")]])
+
+
+# ------------------------------------------------------------------ menu geral FIXADO (29/12, pedido do Pedro)
+# Guardado em arquivo próprio (o ac_estado.json é regravado inteiro pelo vigiar). Um por conversa/tópico.
+def menus_fixos() -> list[dict]:
+    return B.ler(_arq("ac_menus.json"), {}).get("menus") or []
+
+
+def _gravar_menus(lst):
+    B.gravar(_arq("ac_menus.json"), {"menus": lst})
+
+
+def _topico_de(m) -> int:
+    return int(getattr(m, "message_thread_id", None) or 0) if getattr(m, "is_topic_message", None) else 0
+
+
+def _mesma_msg(p, m) -> bool:
+    return bool(p) and p.get("msg") == getattr(m, "message_id", None) and str(p.get("chat")) == str(m.chat.id)
+
+
+def menu_fixo(ac) -> tuple[str, Kb, str]:
+    """(texto, botões, assinatura) do menu fixado: os mesmos botões do menu, sem "Fechar"."""
+    linhas = [list(x) for x in kb_menu().inline_keyboard][:-2]
+    linhas.append([Bt("🔄 Atualizar", callback_data="ac|fx|r"), Bt("📌 Desafixar", callback_data="ac|fx|0")])
+    lv = texto_livre()
+    corpo = legenda(ac) + (f"\n{lv}" if lv else "")
+    txt = (faixa_sem_dados(ac) + f"📌 <b>Menu do ar</b> · {_agora():%d/%m %H:%M}\n{corpo}\n\n"
+           "Toque numa opção: ela abre no fim da conversa.")
+    rot = "|".join(b.text for lin in linhas for b in lin)
+    return txt, Kb(linhas), f"{corpo}|{rot}|{bool(ac.get('sem_dados'))}"
+
+
+async def _atualizar_menu(bot, ac, p, forcar=False) -> bool:
+    """False = a mensagem foi apagada (tirar da lista)."""
+    txt, kb, assin = menu_fixo(ac)
+    if not forcar and assin == p.get("assin") and time.time() - p.get("em", 0) < 15 * 60:
+        return True
+    try:
+        await bot.edit_message_text(B.limpar_texto(txt), p["chat"], p["msg"], parse_mode=ParseMode.HTML,
+                                    reply_markup=kb)
+    except Exception as e:
+        er = str(e).lower()
+        if "not found" in er or "can't be edited" in er:
+            return False
+        if "not modified" not in er:
+            B.log.warning("AC: não atualizei o menu fixado: %s", e)
+            return True
+    p.update(assin=assin, em=time.time())
+    return True
+
+
+async def menus_tick(bot, ac):
+    lst = menus_fixos()
+    if not lst:
+        return
+    ok = {(p["chat"], p["msg"]): p for p in lst if await _atualizar_menu(bot, ac, p)}
+    vistos = {(p["chat"], p["msg"]) for p in lst}
+    # relê antes de gravar: alguém pode ter fixado/desafixado enquanto atualizava
+    _gravar_menus([ok.get((p["chat"], p["msg"]), p) for p in menus_fixos()
+                   if (p["chat"], p["msg"]) in ok or (p["chat"], p["msg"]) not in vistos])
+
+
+async def _tirar_menu(bot, p):
+    for f in (bot.unpin_chat_message, bot.delete_message):
+        try:
+            await f(p["chat"], message_id=p["msg"])
+        except Exception as e:
+            B.log.info("AC: menu fixado antigo: %s", e)
+
+
+async def fixar_menu(bot, msg, ac):
+    """Manda o menu na conversa/tópico de "msg" e fixa. Se já havia um fixado ali, troca pelo novo."""
+    txt, kb, assin = menu_fixo(ac)
+    m = await msg.reply_text(B.limpar_texto(txt), parse_mode=ParseMode.HTML, reply_markup=kb)
+    lst, top = menus_fixos(), _topico_de(m)
+    velhos = [p for p in lst if str(p["chat"]) == str(m.chat.id) and int(p.get("top") or 0) == top]
+    _gravar_menus([p for p in lst if p not in velhos]
+                  + [{"chat": m.chat.id, "msg": m.message_id, "top": top, "assin": assin, "em": time.time()}])
+    for p in velhos:
+        await _tirar_menu(bot, p)
+    try:
+        await bot.pin_chat_message(m.chat.id, m.message_id, disable_notification=True)
+    except Exception as e:
+        B.log.warning("AC: não fixei o menu: %s", e)
+        await msg.reply_text("O menu está pronto, mas não consegui fixar sozinho (o robô precisa ser administrador "
+                             "com permissão de fixar mensagens). Fixe à mão: toque e segure no menu → Fixar.")
+
+
+async def cmd_ac_fixar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not pode_mandar(update.effective_user.id):
+        await update.effective_message.reply_text("Só o gestor pode fixar o menu do ar.")
+        return
+    await fixar_menu(context.bot, update.effective_message, await asyncio.to_thread(retrato_tela))
 
 
 def kb_principal():
@@ -214,7 +314,8 @@ def kb_principal():
                [Bt("🚀 Turbo 19°", callback_data="ac|tb"), Bt(f"🌿 Econômico {AI._num(ECO_TEMP)}", callback_data="ac|ec")],
                [Bt(_rotulo_pre(), callback_data="ac|pr|v")],
                [Bt(_rotulo_part(), callback_data="ac|pt|v")],
-               [_botao_livre()]])
+               [_botao_livre()],
+               [Bt("📌 Fixar este menu aqui", callback_data="ac|fx|1")]])
 
 
 def legenda(ac) -> str:
@@ -246,9 +347,12 @@ async def cmd_ac(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def _eh_painel(m) -> bool:
-    """A mensagem é o painel fixado? Então nunca troca o painel: abre a tela nova embaixo."""
-    pn = B.ler(_arq("ac_estado.json"), {}).get("painel") or {}
-    return pn.get("msg") == getattr(m, "message_id", None) and str(pn.get("chat")) == str(getattr(m.chat, "id", ""))
+    """É mensagem que não pode ser trocada? Então a tela nova abre embaixo. Vale para o painel (e os extras),
+    o menu fixado e um pedido que ainda espera a resposta do notebook (ela é escrita nessa mesma mensagem)."""
+    est = B.ler(_arq("ac_estado.json"), {})
+    fixas = [est.get("painel")] + list(est.get("paineis_extra") or []) + menus_fixos()
+    fixas += list(B.ler(_arq("ac_pendentes.json"), {}).values())
+    return any(_mesma_msg(p, m) for p in fixas)
 
 
 def _volta_cb(volta: str) -> str:
@@ -363,7 +467,7 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if acao in ("r", "pnr"):
             await q.answer("Ainda sem dados do ar: o que está na tela é a última leitura.", show_alert=True)
             return
-        if not ac["unidades"] and acao not in ("lv", "menu", "h", "mr"):
+        if not ac["unidades"] and acao not in ("lv", "menu", "h", "mr", "fx"):
             await q.answer("Ainda não tenho nenhuma leitura do ar guardada.", show_alert=True)
             return
     if acao == "r":
@@ -383,6 +487,27 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             await q.edit_message_text(B.limpar_texto(texto), parse_mode=ParseMode.HTML, reply_markup=kb)
 
+    if acao == "fx":  # 29/12: menu geral fixado (1 = fixar aqui, 0 = desafixar, r = atualizar)
+        op = partes[2]
+        if op == "r":
+            lst = menus_fixos()
+            for p in lst:
+                if _mesma_msg(p, q.message):
+                    await _atualizar_menu(context.bot, ac, p, forcar=True)
+            _gravar_menus(lst)
+            await q.answer("Ainda sem dados do ar" if ac.get("sem_dados") else "Atualizado")
+            return
+        if not pode_mandar(q.from_user.id):
+            await q.answer("Só o gestor fixa ou desafixa o menu.", show_alert=True)
+            return
+        if op == "1":
+            await q.answer("Fixando o menu…")
+            await fixar_menu(context.bot, q.message, ac)
+        else:
+            await q.answer("Menu desafixado")
+            _gravar_menus([p for p in menus_fixos() if not _mesma_msg(p, q.message)])
+            await _tirar_menu(context.bot, {"chat": q.message.chat.id, "msg": q.message.message_id})
+        return
     if acao == "lv":  # modo LIVRE global (1 = suspender o robô, 0 = voltar ao automático)
         quer = partes[2] == "1"
         if not pode_operar(q.from_user.id, q.message.chat.id):
@@ -606,8 +731,8 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
         nome = getattr(q.from_user, "first_name", None) or "alguém"
         await q.answer("Liberado!")
         desl = [x for x in lst if not x.get("ligado")]
-        kb = Kb([[Bt(f"🟢 Ligar agora os desligados ({len(desl)})", callback_data=f"ac|c|1|{quem}|cf")]]) \
-            if desl else None
+        kb = Kb([[Bt(f"🟢 Ligar agora os desligados ({len(desl)})", callback_data=f"ac|c|1|{quem}|cf")],
+                 [Bt("☰ Menu do ar", callback_data="ac|menu")]]) if desl else kb_apos()
         txt = (f"🔓 <b>{B.esc(nome_alvo(quem, ac)[:1].upper() + nome_alvo(quem, ac)[1:])} liberado(s) até {r['fim']}</b> (por {B.esc(nome)}).\n"
                "O robô não vai desligar esses aparelhos até o fim do período. Pode ligar pelo controle, pela central "
                "ou aqui.")
@@ -745,7 +870,7 @@ async def botao(update: Update, context: ContextTypes.DEFAULT_TYPE):
             t2 = (f"⏳ {ic} <b>{modo} até {ate_txt}</b>: ajuste de <b>{AI._num(tt)}</b>{'' if eco else ' e ventilador no máximo'} nos {len(us)} aparelhos "
                   f"do salão, por {B.esc(nome)}, enviado ao notebook da loja. O resultado aparece aqui em alguns minutos.")
             if desl:
-                m2 = await q.message.reply_text(B.limpar_texto(t2), parse_mode=ParseMode.HTML)
+                m2 = await q.message.reply_text(B.limpar_texto(t2), parse_mode=ParseMode.HTML, reply_markup=kb_apos())
                 await pedir(context.bot, True, us, orig, m2.chat.id, m2.message_id, t2, editar=False, temp=tt,
                             vent=vmax)
             else:
@@ -949,7 +1074,7 @@ async def pedir(bot, ligar, lst, origem, chat, msg_id, texto, editar, temp=None,
              "Costuma ser instabilidade passageira do GitHub: tente de novo em 1–2 minutos.")
         if editar:
             try:
-                await bot.edit_message_text(t, chat, msg_id)
+                await bot.edit_message_text(t, chat, msg_id, reply_markup=kb_apos())
             except Exception:
                 pass
             return
@@ -963,7 +1088,8 @@ async def pedir(bot, ligar, lst, origem, chat, msg_id, texto, editar, temp=None,
                 pass
         return
     if editar:
-        await bot.edit_message_text(B.limpar_texto(texto), chat, msg_id, parse_mode=ParseMode.HTML)
+        await bot.edit_message_text(B.limpar_texto(texto), chat, msg_id, parse_mode=ParseMode.HTML,
+                                    reply_markup=kb_apos())
     if not acompanhar:
         return
     pend = B.ler(_arq("ac_pendentes.json"), {})
@@ -1182,9 +1308,10 @@ async def vigiar(context: ContextTypes.DEFAULT_TYPE):
         try:
             if p.get("msg"):
                 await bot.edit_message_text(B.limpar_texto(txt), p["chat"], p["msg"], parse_mode=ParseMode.HTML,
-                                            reply_markup=Kb([[Bt("☰ Menu do ar", callback_data="ac|menu")]]))
+                                            reply_markup=kb_apos())
             else:
                 await bot.send_message(p["chat"], B.limpar_texto(txt), parse_mode=ParseMode.HTML,
+                                       reply_markup=kb_apos(),
                                        **({"message_thread_id": p["top"]} if p.get("top") else {}))
         except Exception:
             B.log.exception("AC: não consegui responder o pedido")
@@ -1245,6 +1372,10 @@ async def vigiar(context: ContextTypes.DEFAULT_TYPE):
         await bloqueio_tick(bot, ac, est)
         await alertas_tick(bot, ac, est)
     await painel_tick(bot, ac, est)
+    try:
+        await menus_tick(bot, ac)
+    except Exception:
+        B.log.exception("AC: menu fixado falhou")
     try:
         await rel_tick(bot, ac, est)
     except Exception:
@@ -1377,7 +1508,7 @@ async def horarios_tick(bot, ac, est, so_varredura=False):
                  f"{'ligando' if ligar else 'desligando'} {len(lst)} aparelho(s) ({B.esc(quem)}).\n"
                  + ", ".join(B.esc(u["nome"]) for u in lst[:15])
                  + (f"\nMantidos ligados: " + ", ".join(B.esc(u["nome"]) for u in mantidos) if mantidos else ""))
-        m = await avisar(bot, texto)
+        m = await avisar(bot, texto, reply_markup=kb_apos())
         chat, top = destino()
         await pedir(bot, ligar, lst, f"horario:{h['hora']}", chat, m.message_id if m else None, texto,
                     editar=False)
@@ -1426,7 +1557,7 @@ async def botao_aviso(update, context, acao, k, extra=None):
         await q.edit_message_text(
             B.limpar_texto(f"<b>Desligamento do ar adiado para {novo:%H:%M}</b> ⏸️\n"
                            f"Adiado por {B.esc(quem)}. Aviso de novo {AVISO_MIN()} min antes."),
-            parse_mode=ParseMode.HTML)
+            parse_mode=ParseMode.HTML, reply_markup=kb_apos())
     else:
         if not pode_operar(q.from_user.id, q.message.chat.id):
             await q.answer("Só pessoas do grupo podem antecipar o desligamento.",
@@ -1574,7 +1705,7 @@ async def botao_ajuste(q, context, acao, ref, ac):
            + ", ".join(B.esc(u["nome"]) for u in lst)
            + ". O resultado aparece aqui em alguns minutos.")
     if so and len(ids) > 1:  # ajustou só um: mantém a pergunta para os outros e responde à parte
-        m = await q.message.reply_text(B.limpar_texto(txt), parse_mode=ParseMode.HTML)
+        m = await q.message.reply_text(B.limpar_texto(txt), parse_mode=ParseMode.HTML, reply_markup=kb_apos())
         await pedir(context.bot, True, lst, f"ajuste:{q.from_user.id}", m.chat.id, m.message_id, txt,
                     editar=False, temp=para)
     else:
@@ -1830,7 +1961,7 @@ async def iniciar_teste(bot, ac, quem, q):
            f"{len(lst)} aparelho(s) ligando em {TESTE_TEMP:g}°. Resultado por volta das <b>{fim:%H:%M}</b>, "
            "e depois cada um volta como estava.")
     try:
-        await q.edit_message_text(B.limpar_texto(txt), parse_mode=ParseMode.HTML)
+        await q.edit_message_text(B.limpar_texto(txt), parse_mode=ParseMode.HTML, reply_markup=kb_apos())
     except Exception:
         pass
 
@@ -1881,7 +2012,7 @@ async def teste_tick(bot, ac, est):
     L += ["", f"Critério: a temperatura do ambiente tem que cair pelo menos {TESTE_QUEDA_OK:g}° em {TESTE_MIN} min. "
               "Ambiente com porta aberta ou muita gente pode cair menos.",
           "Agora cada aparelho volta como estava antes do teste."]
-    await bot.send_message(t["chat"], "\n".join(L), parse_mode=ParseMode.HTML)
+    await bot.send_message(t["chat"], "\n".join(L), parse_mode=ParseMode.HTML, reply_markup=kb_apos())
     # volta como estava: temperatura de antes (agrupada) e desliga os que estavam desligados
     por_temp = {}
     for i in t["ids"]:
@@ -2314,7 +2445,7 @@ async def bloqueio_tick(bot, ac, est):
                 texto = (f"⏸️ <b>Ar desligado das {ini:%H:%M} às {r['fim']}</b>: desligando {len(lig)} aparelho(s)"
                          + (f". Voltam a ligar às {r['fim']}." if r.get("religar") else ".") + "\n"
                          + ", ".join(B.esc(u["nome"]) for u in lig))
-                m = await avisar(bot, texto)
+                m = await avisar(bot, texto, reply_markup=kb_apos())
                 chat, _ = destino()
                 await pedir(bot, False, lig, f"bloqueio:{r['id']}", chat, m.message_id if m else None, texto,
                             editar=False)
@@ -2403,7 +2534,7 @@ async def botao_aviso_bloq(update, context, acao, k, extra=None):
         await q.answer(f"Adiado para {novo:%H:%M}")
         await q.edit_message_text(B.limpar_texto(f"<b>Desligamento do ar adiado para {novo:%H:%M}</b> ⏸️\n"
                                                  f"Adiado por {B.esc(quem)}. Aviso de novo {AVISO_MIN()} min antes."),
-                                  parse_mode=ParseMode.HTML)
+                                  parse_mode=ParseMode.HTML, reply_markup=kb_apos())
     elif acao == "bk":
         st["ini_adiado"] = hj.isoformat()
         B.gravar(_arq("ac_estado.json"), est)
@@ -3325,6 +3456,7 @@ def registrar_handlers(app):
     app.add_handler(CommandHandler(["ac_conferencia", "ac_ligados"], cmd_ac_conferencia))
     app.add_handler(CommandHandler("ac_evitar", cmd_ac_evitar))
     app.add_handler(CommandHandler("ac_painel", cmd_ac_painel))
+    app.add_handler(CommandHandler(["ac_fixar", "ac_menu_fixo"], cmd_ac_fixar))
     app.add_handler(CommandHandler("ac_bloqueios", cmd_ac_bloqueios))
     app.add_handler(CommandHandler("configurar_gerencia", cmd_configurar_gerencia))
     app.add_handler(CommandHandler(["ac_limite", "ac_ajuste", "ac_regras"], cmd_ac_regras))
