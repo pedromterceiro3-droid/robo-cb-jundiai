@@ -353,6 +353,8 @@ def _juntar_linhas(j: dict) -> dict:
         return j
     for i in range(1, len(ls)):
         ls[i] = "0" * (4 - len(ls[i].replace(".", ""))) + ls[i]
+    if len(ls) == 3 and "." in ls[2]:  # 29/12: no kWh o ponto fica só na linha de baixo; ponto visto acima é reflexo
+        ls[:2] = [x.replace(".", "") for x in ls[:2]]
     inteiros, _, dec = "".join(ls).partition(".")
     return dict(j, inteiros=inteiros, decimais=dec.replace(".", "") or None)
 

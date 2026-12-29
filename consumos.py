@@ -505,10 +505,26 @@ def eh_qgbt(legenda: str) -> bool:
     return bool(_QGBT.search(B.normalizar(legenda or "")))
 
 
-def tela_do_qgbt(j) -> bool:
-    """No kWh, só a 3ª linha tem ponto (17 / 9942 / 6.050). Tensão, corrente e FP têm ponto já na 1ª ou na 2ª."""
+def _eh_kwh(j) -> bool:
+    """O número das 3 linhas (sem olhar os pontos) continua a última leitura de energia? Então é o kWh, e não outra tela."""
+    ant = anterior(ENERGIA)[0]
+    dig = "".join(re.sub(r"\D", "", str(x)).zfill(4) for x in ((j or {}).get("linhas") or []))
+    return bool(ant and dig and 0 <= int(dig) / 1000 - ant <= 15000)
+
+
+QGBT_DESDE = 12  # 29/12 (Pedro): no domingo há as duas leituras; quem separa é o horário (energia de manhã, QGBT à tarde)
+
+
+def tela_do_qgbt(j, quando=None) -> bool:
+    """No kWh, só a 3ª linha tem ponto (17 / 9942 / 6.050). Tensão, corrente e FP têm ponto já na 1ª ou na 2ª.
+    29/12 (Pedro): o QGBT só é lido no DOMINGO, a partir do meio-dia; fora disso toda foto do painel é a energia. Na foto certa de 29/12 o
+    robô viu um ponto a mais e ignorou a leitura: agora, se o número continua a última leitura, nunca é QGBT."""
+    q = quando or datetime.now(B.FUSO)
+    if q.weekday() != 6 or q.hour < QGBT_DESDE or _eh_kwh(j):
+        return False
     ls = [str(x) for x in ((j or {}).get("linhas") or [])]
-    return (j or {}).get("tipo") == "energia" and len(ls) == 3 and any(re.search(r"\d[.,]\d", x) for x in ls[:2])
+    # domingo à tarde e o número não continua o do kWh: com 3 linhas é o QGBT, tenha visto o ponto ou não
+    return (j or {}).get("tipo") == "energia" and len(ls) == 3
 
 
 def energia_ja_lida() -> bool:
@@ -642,7 +658,7 @@ async def _foto(bot, msg):
                     await B.reagir(bot, msg, "👀")
 
                 async def pular(j):
-                    if tela_do_qgbt(j):
+                    if tela_do_qgbt(j, msg.date.astimezone(B.FUSO)):
                         if alb:
                             _ALBUNS[alb] = True
                         return "tela do QGBT"
