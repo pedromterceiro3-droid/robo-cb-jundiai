@@ -297,7 +297,7 @@ async def ler_medidor(foto: bytes, nome: str, anterior: float | None = None) -> 
 
 
 # 24/12: escrito a partir das fotos reais dos 4 medidores da loja
-P_QUAL_MEDIDOR = """A foto deveria mostrar UM dos 4 medidores de consumo de um restaurante. {legenda}
+P_QUAL_MEDIDOR = """A foto deveria mostrar UM dos medidores de um restaurante. {legenda}
 1) GÁS DA COZINHA: medidor Itron G25, etiqueta "REGISTRO COZINHA", muitas vezes atrás de uma grade amarela.
    Visor de roletes: 6 dígitos em fundo preto, vírgula, 2 dígitos em fundo vermelho. A grade pode cobrir parte de um dígito.
 2) GÁS DO AR-CONDICIONADO: medidor LAO G10, etiqueta "GAS ARCONDICIONADO".
@@ -307,10 +307,12 @@ P_QUAL_MEDIDOR = """A foto deveria mostrar UM dos 4 medidores de consumo de um r
    Uma setinha vermelha acesa embaixo do visor mostra a grandeza: kWh, kVAh ou kVARh.
 4) ÁGUA: hidrômetro azul redondo Accell. Visor de roletes: 5 dígitos pretos e 1 dígito VERMELHO (decimal), depois "m³".
    Ignore os dois relógios de ponteiro.
+5) PRESSÃO DE GÁS (não é medidor de consumo): manômetro redondo de fundo branco, com UM ponteiro grande e escala até 1000,
+   num cano amarelo; às vezes há um relógio digital atrás. Aí tipo = "pressao" e o resto null: não leia o número.
 Regras: leia dígito por dígito, sem adivinhar. Rolete parado entre dois números: use o que está SAINDO (o menor;
 entre 9 e 0, use 9). Ignore número de série, código de barras, Qmax, Qmin, Pmax, temperatura, data e hora.
 Se um dígito estiver coberto ou borrado e não der para ter certeza, legivel = false.
-JSON: {{"tipo": "agua"|"energia"|"gas"|"outro", "local": "cozinha"|"ar"|null (só para gás, pela etiqueta ou marca),
+JSON: {{"tipo": "agua"|"energia"|"gas"|"pressao"|"outro", "local": "cozinha"|"ar"|null (só para gás, pela etiqueta ou marca),
 "legivel": true/false, "inteiros": "só dígitos pretos"|null, "decimais": "só dígitos vermelhos"|null,
 "linhas": ["linha 1","linha 2","linha 3"]|null (só para energia), "grandeza": "kWh"|"kVAh"|"kVARh"|null (só energia),
 "certeza": "alta"|"media"|"baixa", "visor": [y_min, x_min, y_max, x_max] (retângulo só dos dígitos do visor, de 0 a 1000)

@@ -43,6 +43,7 @@ import visao as VISAO
 import consumos as CONSUMOS
 import consumos_gia as CONS_GIA
 import consumos_corr as CONS_CORR
+import pressao_gas as PRESSAO
 import conf_diretoria as CONF_DIR
 import painel_gas as PAINEL_GAS
 import ultimo_aviso as ULTIMO
@@ -7381,6 +7382,8 @@ def montar_app(token: str) -> Application:
     CONS_GIA.setup(_sys.modules[__name__])
     CONS_GIA.registrar_handlers(app)
     CONS_CORR.setup(_sys.modules[__name__])
+    PRESSAO.setup(_sys.modules[__name__])
+    PRESSAO.registrar_handlers(app)
     CONS_CORR.registrar_handlers(app)
     CONF_DIR.setup(_sys.modules[__name__])
     ULTIMO.setup(_sys.modules[__name__])

@@ -486,7 +486,7 @@ async def on_mensagem(update: Update, context) -> bool:
         asyncio.create_task(_foto(context.bot, msg))
         return True
     if msg.text and alvo:
-        return await B.CONS_CORR.on_texto(context.bot, msg, alvo) or await _numero(context.bot, msg, alvo)
+        return await B.CONS_CORR.on_texto(context.bot, msg, alvo) or await B.PRESSAO.on_texto(context.bot, msg, alvo) or await _numero(context.bot, msg, alvo)
     return False
 
 
@@ -658,6 +658,8 @@ async def _foto(bot, msg):
                     await B.reagir(bot, msg, "👀")
 
                 async def pular(j):
+                    if j.get("tipo") == "pressao":
+                        return "pressao"
                     if tela_do_qgbt(j, msg.date.astimezone(B.FUSO)):
                         if alb:
                             _ALBUNS[alb] = True
@@ -666,6 +668,9 @@ async def _foto(bot, msg):
                         return "energia de hoje já registrada"
                     return ""
                 r = await ler_ate_bater(dados, legenda, coerente, no_meio=relendo, pular=pular)
+                if r.get("pular") == "pressao":  # 31/12: manômetro do gás (seg e qui)
+                    await B.PRESSAO.foto(bot, msg, dados, fid)
+                    return
                 if r.get("pular"):
                     B.log.info("Consumos: foto ignorada: %s", r["pular"])
                     await B.reagir(bot, msg, "👌")
